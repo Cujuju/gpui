@@ -96,8 +96,9 @@ impl SharedTexture {
     /// signalling `sync.signal` on the GPU freezes the window. If `write` fails or
     /// panics, the texture is lost, because GPUI cannot tell what was submitted.
     ///
-    /// Removing a D3D12 device completes its fences. A writer on another API must signal
-    /// `sync.signal` itself after losing its device, or the window freezes.
+    /// Removing a D3D12 device completes its fences. A writer on another API that loses its
+    /// device must signal `sync.signal` itself, or the window freezes. It must do so only if
+    /// the fence is still below that value, and then create a new texture.
     ///
     /// This does not schedule a redraw. Refresh the window if it is not already drawing.
     pub fn write<T>(&self, write: impl FnOnce(SharedTextureSync) -> Result<T>) -> Result<T> {

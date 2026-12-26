@@ -2,7 +2,10 @@ use std::{
     any::Any,
     cell::Cell,
     os::windows::io::{AsHandle, FromRawHandle, OwnedHandle},
-    rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use anyhow::{Context, Result};
@@ -37,8 +40,8 @@ pub(crate) struct D3D11SharedTexture {
     fence_handle: OwnedHandle,
     size: Size<DevicePixels>,
     adapter_luid: i64,
-    /// Whether the renderer has replaced `device`, which may still be healthy.
-    device_retired: Rc<Cell<bool>>,
+    /// Whether GPUI has replaced `device`, which may still be healthy.
+    device_retired: Arc<AtomicBool>,
     /// Last fence value a finished write or a read signals. Each waits for the one before.
     last_signal: Cell<u64>,
     written: Cell<bool>,
@@ -163,7 +166,7 @@ impl PlatformSharedTexture for D3D11SharedTexture {
     }
 
     fn is_lost(&self) -> bool {
-        if self.writing.get() || self.device_retired.get() {
+        if self.writing.get() || self.device_retired.load(Ordering::Acquire) {
             return true;
         }
         // SAFETY: `device` and `fence` are live COM objects owned by `self`.
@@ -235,7 +238,7 @@ mod tests {
         core::Interface,
     };
 
-    use crate::D3D11HeadlessRenderer;
+    use crate::{D3D11HeadlessRenderer, directx_devices::DirectXDevices};
 
     /// Far longer than a GPU signal takes, so a failure is reported instead of hanging.
     const FENCE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -710,6 +713,30 @@ mod tests {
 
         let recovered = renderer.render_scene_to_image(&new_scene, device_size(16, 16))?;
         assert_eq!(pixel_at(&recovered, 8, 8), [0, 255, 0, 255]);
+        Ok(())
+    }
+
+    #[test]
+    fn device_swap_loses_a_texture_that_outlived_its_own_renderer() -> Result<()> {
+        let devices = DirectXDevices::new()?;
+        let creator = D3D11HeadlessRenderer::with_devices(&devices)?;
+        let mut other = D3D11HeadlessRenderer::with_devices(&devices)?;
+        let texture = creator.create_shared_texture(device_size(16, 16))?;
+        drop(creator);
+        let writer = SecondDevice::on_adapter(adapter_luid(&texture))?;
+        let opened = OpenedSharedTexture::open(&writer, &texture)?;
+        opened.write_clear(&writer, &texture, [0.0, 1.0, 0.0, 1.0])?;
+
+        let full = scaled_bounds(0.0, 0.0, 16.0, 16.0);
+        let mut scene = Scene::default();
+        scene.insert_primitive(surface_primitive(full, full, 1.0, &texture));
+        scene.finish();
+        let image = other.render_scene_to_image(&scene, device_size(16, 16))?;
+        assert_eq!(pixel_at(&image, 8, 8), [0, 255, 0, 255]);
+        assert!(!texture.is_lost());
+
+        other.handle_device_lost()?;
+        assert!(texture.is_lost());
         Ok(())
     }
 

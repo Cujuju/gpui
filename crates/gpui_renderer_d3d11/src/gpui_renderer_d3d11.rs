@@ -97,14 +97,36 @@ impl D3D11Session {
 
             // Recreating the device too soon after loss can leave windows blank.
             std::thread::sleep(Duration::from_millis(350));
-            graphics.devices = try_to_recover_from_device_lost(|| {
+            let devices = try_to_recover_from_device_lost(|| {
                 DirectXDevices::new()
                     .context("Failed to recreate new DirectX devices after device lost")
             })?;
+            let replaced = std::mem::replace(&mut graphics.devices, devices);
+            replaced.retired.store(true, Ordering::Release);
             log::info!("DirectX devices successfully recreated.");
 
             on_recovered(&graphics);
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn device_monitor_retires_healthy_devices_it_replaces() -> Result<()> {
+        let session = D3D11Session::new(true)?;
+        let mut check = session.device_monitor(|recovered| {
+            assert!(!recovered.devices.retired.load(Ordering::Acquire));
+        });
+        check()?;
+        assert!(!session.devices.retired.load(Ordering::Acquire));
+
+        session.invalidate_devices.store(true, Ordering::Release);
+        check()?;
+        assert!(session.devices.retired.load(Ordering::Acquire));
+        Ok(())
     }
 }

@@ -1,5 +1,4 @@
 use std::{
-    cell::Cell,
     ops::Range,
     rc::Rc,
     slice,
@@ -135,8 +134,7 @@ pub(crate) struct DirectXRendererDevices {
     pub(crate) device_context: ID3D11DeviceContext,
     device_context1: Option<ID3D11DeviceContext1>,
     device_context4: Option<ID3D11DeviceContext4>,
-    /// Set when the renderer moves to new devices, which these may outlive in shared textures.
-    pub(crate) retired: Rc<Cell<bool>>,
+    pub(crate) retired: Arc<AtomicBool>,
     dxgi_device: Option<IDXGIDevice>,
     annotation: Option<ID3DUserDefinedAnnotation>,
 }
@@ -206,6 +204,7 @@ impl DirectXRendererDevices {
             dxgi_factory,
             device,
             device_context,
+            retired,
         } = directx_devices;
         let dxgi_device = if disable_direct_composition {
             None
@@ -223,7 +222,7 @@ impl DirectXRendererDevices {
             device_context: device_context.clone(),
             device_context1,
             device_context4,
-            retired: Rc::default(),
+            retired: retired.clone(),
             dxgi_device,
             annotation,
         })
@@ -462,7 +461,7 @@ impl D3D11Renderer {
         self.resources.take();
         self.direct_composition.take();
         if let Some(devices) = self.devices.take() {
-            devices.retired.set(true);
+            devices.retired.store(true, Ordering::Release);
         }
 
         #[cfg(debug_assertions)]

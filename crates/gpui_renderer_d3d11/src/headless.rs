@@ -23,8 +23,11 @@ impl D3D11HeadlessRenderer {
     /// Creates a renderer on the first adapter that supports GPUI's feature level.
     /// Machines without a GPU get the WARP software adapter.
     pub fn new() -> Result<Self> {
-        let devices = DirectXDevices::new().context("Creating DirectX devices")?;
-        let renderer = D3D11Renderer::new_offscreen(&devices, headless_font_rendering_params())
+        Self::with_devices(&DirectXDevices::new().context("Creating DirectX devices")?)
+    }
+
+    pub(crate) fn with_devices(devices: &DirectXDevices) -> Result<Self> {
+        let renderer = D3D11Renderer::new_offscreen(devices, headless_font_rendering_params())
             .context("Creating headless DirectX renderer")?;
         Ok(Self {
             #[cfg(feature = "bench-support")]

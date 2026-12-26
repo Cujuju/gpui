@@ -1,3 +1,5 @@
+use std::sync::{Arc, atomic::AtomicBool};
+
 use anyhow::{Context, Result};
 use gpui_util::ResultExt;
 use itertools::Itertools;
@@ -41,6 +43,9 @@ pub(crate) struct DirectXDevices {
     pub(crate) dxgi_factory: IDXGIFactory6,
     pub(crate) device: ID3D11Device,
     pub(crate) device_context: ID3D11DeviceContext,
+    /// Whether these devices were replaced, though they may still be healthy. Shared by
+    /// everything created on them.
+    pub(crate) retired: Arc<AtomicBool>,
 }
 
 impl DirectXDevices {
@@ -68,6 +73,7 @@ impl DirectXDevices {
             dxgi_factory,
             device,
             device_context,
+            retired: Arc::default(),
         })
     }
 }

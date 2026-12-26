@@ -115,7 +115,10 @@ impl Element for Surface {
             SurfaceSource::SharedTexture(texture) => {
                 // An unscaled texture covers exactly its own size in device pixels.
                 let size = texture.size().to_pixels(window.scale_factor());
-                let new_bounds = self.object_fit.fit(bounds, size);
+                let mut new_bounds = self.object_fit.fit(bounds, size);
+                if new_bounds.size == size {
+                    new_bounds.origin = window.pixel_snap_point(new_bounds.origin);
+                }
                 window.paint_surface(new_bounds, texture.clone());
             }
         }
@@ -166,21 +169,28 @@ mod tests {
 
     #[gpui::test]
     fn unscaled_shared_texture_covers_its_own_device_pixels(cx: &mut TestAppContext) {
-        let texture_size = size(DevicePixels(60), DevicePixels(40));
-        let texture = SharedTexture::new(Rc::new(UnwrittenTexture(texture_size)));
-        for object_fit in [ObjectFit::None, ObjectFit::ScaleDown] {
-            let mut cx = cx.add_empty_window();
-            cx.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
-                surface(texture.clone())
-                    .object_fit(object_fit)
-                    .size_full()
-                    .into_any_element()
-            });
-            cx.update(|window, _| {
-                assert_ne!(window.scale_factor(), 1.0);
-                let painted = window.rendered_frame.scene.surfaces[0].bounds.size;
-                assert_eq!(painted, size(ScaledPixels(60.), ScaledPixels(40.)));
-            });
+        let mut cx = cx.add_empty_window();
+        for scale_factor in [1.0, 1.25, 1.5, 1.75, 2.0] {
+            cx.simulate_scale_factor_change(scale_factor);
+            // Even and odd leftovers put the centred origin on and between device pixels.
+            for side in 1..=40 {
+                for object_fit in [ObjectFit::None, ObjectFit::ScaleDown] {
+                    let texture_size = size(DevicePixels(side), DevicePixels(side));
+                    let texture = SharedTexture::new(Rc::new(UnwrittenTexture(texture_size)));
+                    cx.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
+                        surface(texture)
+                            .object_fit(object_fit)
+                            .size_full()
+                            .into_any_element()
+                    });
+                    cx.update(|window, _| {
+                        assert_eq!(window.scale_factor(), scale_factor);
+                        let painted = window.rendered_frame.scene.surfaces[0].bounds.size;
+                        let side = ScaledPixels(side as f32);
+                        assert_eq!(painted, size(side, side), "at scale {scale_factor}");
+                    });
+                }
+            }
         }
     }
 }
