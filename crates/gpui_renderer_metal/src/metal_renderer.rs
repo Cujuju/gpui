@@ -1228,7 +1228,7 @@ impl MetalRenderer {
         for (index, surface) in surfaces.iter().enumerate() {
             let image_buffer = match &surface.source {
                 gpui::SurfaceSource::Surface(image_buffer) => image_buffer,
-                // Shared textures are not implemented on Metal yet.
+                // Shared textures and surface opacity are not implemented on Metal yet.
                 gpui::SurfaceSource::SharedTexture(_) => continue,
             };
             let texture_size = size(

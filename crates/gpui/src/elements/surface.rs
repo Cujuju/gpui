@@ -113,7 +113,9 @@ impl Element for Surface {
                 window.paint_surface(new_bounds, surface.clone());
             }
             SurfaceSource::SharedTexture(texture) => {
-                let new_bounds = self.object_fit.get_bounds(bounds, texture.size());
+                // An unscaled texture covers exactly its own size in device pixels.
+                let size = texture.size().to_pixels(window.scale_factor());
+                let new_bounds = self.object_fit.fit(bounds, size);
                 window.paint_surface(new_bounds, texture.clone());
             }
         }
@@ -123,5 +125,62 @@ impl Element for Surface {
 impl Styled for Surface {
     fn style(&mut self) -> &mut StyleRefinement {
         &mut self.style
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{any::Any, rc::Rc};
+
+    use super::*;
+    use crate::{
+        DevicePixels, IntoElement as _, PlatformSharedTexture, ScaledPixels, SharedTextureHandles,
+        SharedTextureSync, Size, TestAppContext, point, px, size,
+    };
+
+    struct UnwrittenTexture(Size<DevicePixels>);
+
+    impl PlatformSharedTexture for UnwrittenTexture {
+        fn size(&self) -> Size<DevicePixels> {
+            self.0
+        }
+
+        fn is_lost(&self) -> bool {
+            false
+        }
+
+        fn handles(&self) -> SharedTextureHandles<'_> {
+            unimplemented!("painting does not use the handles")
+        }
+
+        fn begin_write(&self) -> SharedTextureSync {
+            unimplemented!("the texture is never written")
+        }
+
+        fn finish_write(&self) {}
+
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+
+    #[gpui::test]
+    fn unscaled_shared_texture_covers_its_own_device_pixels(cx: &mut TestAppContext) {
+        let texture_size = size(DevicePixels(60), DevicePixels(40));
+        let texture = SharedTexture::new(Rc::new(UnwrittenTexture(texture_size)));
+        for object_fit in [ObjectFit::None, ObjectFit::ScaleDown] {
+            let mut cx = cx.add_empty_window();
+            cx.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
+                surface(texture.clone())
+                    .object_fit(object_fit)
+                    .size_full()
+                    .into_any_element()
+            });
+            cx.update(|window, _| {
+                assert_ne!(window.scale_factor(), 1.0);
+                let painted = window.rendered_frame.scene.surfaces[0].bounds.size;
+                assert_eq!(painted, size(ScaledPixels(60.), ScaledPixels(40.)));
+            });
+        }
     }
 }

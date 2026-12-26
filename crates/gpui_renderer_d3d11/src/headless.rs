@@ -43,7 +43,6 @@ impl D3D11HeadlessRenderer {
         );
         self.renderer.try_resize(size)?;
         self.renderer.render(scene, CLEAR_COLOR)?;
-        self.renderer.flush();
         self.renderer.check_device()
     }
 

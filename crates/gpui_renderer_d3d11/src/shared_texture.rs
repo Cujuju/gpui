@@ -2,6 +2,7 @@ use std::{
     any::Any,
     cell::Cell,
     os::windows::io::{AsHandle, FromRawHandle, OwnedHandle},
+    rc::Rc,
 };
 
 use anyhow::{Context, Result};
@@ -18,13 +19,14 @@ use windows::{
             },
             Dxgi::{
                 Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC},
-                DXGI_SHARED_RESOURCE_READ, DXGI_SHARED_RESOURCE_WRITE, IDXGIAdapter1,
-                IDXGIResource1,
+                DXGI_SHARED_RESOURCE_READ, DXGI_SHARED_RESOURCE_WRITE, IDXGIResource1,
             },
         },
     },
     core::Interface,
 };
+
+use crate::directx_renderer::DirectXRendererDevices;
 
 pub(crate) struct D3D11SharedTexture {
     device: ID3D11Device,
@@ -35,17 +37,18 @@ pub(crate) struct D3D11SharedTexture {
     fence_handle: OwnedHandle,
     size: Size<DevicePixels>,
     adapter_luid: i64,
-    next_value: Cell<u64>,
-    last_written: Cell<u64>,
-    last_read: Cell<u64>,
+    /// Whether the renderer has replaced `device`, which may still be healthy.
+    device_retired: Rc<Cell<bool>>,
+    /// Last fence value a finished write or a read signals. Each waits for the one before.
+    last_signal: Cell<u64>,
+    written: Cell<bool>,
+    /// Stays set when a write fails: its signal may still arrive and move the fence back.
+    writing: Cell<bool>,
 }
 
 impl D3D11SharedTexture {
-    pub(crate) fn new(
-        device: &ID3D11Device,
-        adapter: &IDXGIAdapter1,
-        size: Size<DevicePixels>,
-    ) -> Result<Self> {
+    pub(crate) fn new(devices: &DirectXRendererDevices, size: Size<DevicePixels>) -> Result<Self> {
+        let device = &devices.device;
         anyhow::ensure!(
             size.width.0 > 0 && size.height.0 > 0,
             "shared texture size must be positive, got {size:?}"
@@ -54,7 +57,8 @@ impl D3D11SharedTexture {
         let height = size.height.0 as u32;
 
         // SAFETY: `adapter` is a live COM object.
-        let adapter_desc = unsafe { adapter.GetDesc1() }.context("reading DXGI adapter desc")?;
+        let adapter_desc =
+            unsafe { devices.adapter.GetDesc1() }.context("reading DXGI adapter desc")?;
         let luid = adapter_desc.AdapterLuid;
         let adapter_luid = ((luid.HighPart as i64) << 32) | (luid.LowPart as i64);
 
@@ -125,14 +129,15 @@ impl D3D11SharedTexture {
             fence_handle,
             size,
             adapter_luid,
-            next_value: Cell::new(1),
-            last_written: Cell::new(0),
-            last_read: Cell::new(0),
+            device_retired: devices.retired.clone(),
+            last_signal: Cell::new(0),
+            written: Cell::new(false),
+            writing: Cell::new(false),
         })
     }
 
     pub(crate) fn is_usable(&self, current_device: &ID3D11Device) -> bool {
-        self.device == *current_device && !self.is_lost() && self.last_written.get() > 0
+        self.device == *current_device && !self.is_lost() && self.written.get()
     }
 
     pub(crate) fn fence(&self) -> &ID3D11Fence {
@@ -143,18 +148,12 @@ impl D3D11SharedTexture {
         &self.view
     }
 
-    pub(crate) fn last_written(&self) -> u64 {
-        self.last_written.get()
+    pub(crate) fn last_signal(&self) -> u64 {
+        self.last_signal.get()
     }
 
-    pub(crate) fn take_next_value(&self) -> u64 {
-        let value = self.next_value.get();
-        self.next_value.set(value + 1);
-        value
-    }
-
-    pub(crate) fn set_last_read(&self, signal: u64) {
-        self.last_read.set(signal);
+    pub(crate) fn set_last_signal(&self, signal: u64) {
+        self.last_signal.set(signal);
     }
 }
 
@@ -164,6 +163,9 @@ impl PlatformSharedTexture for D3D11SharedTexture {
     }
 
     fn is_lost(&self) -> bool {
+        if self.writing.get() || self.device_retired.get() {
+            return true;
+        }
         // SAFETY: `device` and `fence` are live COM objects owned by `self`.
         unsafe {
             self.device.GetDeviceRemovedReason().is_err()
@@ -180,14 +182,17 @@ impl PlatformSharedTexture for D3D11SharedTexture {
     }
 
     fn begin_write(&self) -> SharedTextureSync {
+        self.writing.set(true);
         SharedTextureSync {
-            wait_for: self.last_read.get(),
-            signal: self.take_next_value(),
+            wait_for: self.last_signal.get(),
+            signal: self.last_signal.get() + 1,
         }
     }
 
-    fn finish_write(&self, signal: u64) {
-        self.last_written.set(signal);
+    fn finish_write(&self) {
+        self.last_signal.set(self.last_signal.get() + 1);
+        self.written.set(true);
+        self.writing.set(false);
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -197,7 +202,10 @@ impl PlatformSharedTexture for D3D11SharedTexture {
 
 #[cfg(test)]
 mod tests {
-    use std::os::windows::io::AsRawHandle;
+    use std::{
+        os::windows::io::AsRawHandle,
+        time::{Duration, Instant},
+    };
 
     use anyhow::{Context, Result, anyhow};
     use gpui::{
@@ -228,6 +236,9 @@ mod tests {
     };
 
     use crate::D3D11HeadlessRenderer;
+
+    /// Far longer than a GPU signal takes, so a failure is reported instead of hanging.
+    const FENCE_TIMEOUT: Duration = Duration::from_secs(10);
 
     struct SecondDevice {
         device: ID3D11Device,
@@ -579,39 +590,61 @@ mod tests {
     }
 
     #[test]
-    fn unwritten_and_failed_write_shared_textures_are_skipped() -> Result<()> {
+    fn unwritten_and_lost_shared_textures_are_skipped() -> Result<()> {
         let mut renderer = D3D11HeadlessRenderer::new()?;
         let never_written = renderer.create_shared_texture(device_size(16, 16))?;
         let failed_write = renderer.create_shared_texture(device_size(16, 16))?;
+        let removed_writer = renderer.create_shared_texture(device_size(16, 16))?;
+        let writer = SecondDevice::on_adapter(adapter_luid(&failed_write))?;
 
-        let err = failed_write.write::<()>(|_sync| Err(anyhow!("simulated writer failure")));
-        assert!(err.is_err());
+        // The writer submits a frame and its signal, then reports a failure.
+        let opened = OpenedSharedTexture::open(&writer, &failed_write)?;
+        opened.write_clear(&writer, &failed_write, [0.0, 1.0, 0.0, 1.0])?;
+        let result = failed_write.write::<()>(|sync| {
+            // SAFETY: `opened` belongs to `writer`.
+            unsafe {
+                writer
+                    .context
+                    .ClearRenderTargetView(&opened.rtv, &[1.0, 0.0, 0.0, 1.0]);
+                writer.context4.Signal(&opened.fence, sync.signal)?;
+                writer.context.Flush();
+            }
+            Err(anyhow!("simulated writer failure"))
+        });
+        assert!(result.is_err());
+        assert!(failed_write.is_lost());
+        assert!(failed_write.write(|_| Ok(())).is_err());
+
+        // Removing a D3D12 device completes its fences at `u64::MAX`.
+        let opened = OpenedSharedTexture::open(&writer, &removed_writer)?;
+        opened.write_clear(&writer, &removed_writer, [1.0, 0.0, 0.0, 1.0])?;
+        // SAFETY: `opened` belongs to `writer`.
+        unsafe {
+            writer.context4.Signal(&opened.fence, u64::MAX)?;
+            writer.context.Flush();
+        }
+        let deadline = Instant::now() + FENCE_TIMEOUT;
+        while !removed_writer.is_lost() {
+            assert!(Instant::now() < deadline, "the fence never completed");
+            std::thread::yield_now();
+        }
 
         let full = scaled_bounds(0.0, 0.0, 16.0, 16.0);
         let mut scene = Scene::default();
         scene.insert_primitive(solid_quad(full, gpui::blue()));
         scene.insert_primitive(surface_primitive(full, full, 1.0, &never_written));
         scene.insert_primitive(surface_primitive(full, full, 1.0, &failed_write));
+        scene.insert_primitive(surface_primitive(full, full, 1.0, &removed_writer));
         scene.finish();
 
         let image = renderer.render_scene_to_image(&scene, device_size(16, 16))?;
         assert_eq!(pixel_at(&image, 8, 8), [255, 0, 0, 255]);
 
-        // Neither skipped texture should have been waited on or signalled by GPUI.
-        let mut never_written_wait = None;
-        let _ = never_written.write::<()>(|sync| {
-            never_written_wait = Some(sync.wait_for);
-            Err(anyhow!("inspect only"))
-        });
-        assert_eq!(never_written_wait, Some(0));
-
-        let mut failed_write_wait = None;
-        let _ = failed_write.write::<()>(|sync| {
-            failed_write_wait = Some(sync.wait_for);
-            Err(anyhow!("inspect only"))
-        });
-        assert_eq!(failed_write_wait, Some(0));
-        Ok(())
+        // GPUI did not signal the skipped texture.
+        never_written.write(|sync| {
+            assert_eq!(sync.wait_for, 0);
+            Ok(())
+        })
     }
 
     #[test]
@@ -658,7 +691,9 @@ mod tests {
         let before = renderer.render_scene_to_image(&old_scene, device_size(16, 16))?;
         assert_eq!(pixel_at(&before, 8, 8), [0, 0, 255, 255]);
 
+        // The old device is still healthy, as when a failed resize replaces it.
         renderer.handle_device_lost()?;
+        assert!(old_texture.is_lost());
 
         let after_loss = renderer.render_scene_to_image(&old_scene, device_size(16, 16))?;
         assert_eq!(pixel_at(&after_loss, 8, 8), [255, 0, 0, 255]);
@@ -679,7 +714,37 @@ mod tests {
     }
 
     #[test]
-    fn shared_texture_fence_values_strictly_increase_across_writes_and_reads() -> Result<()> {
+    fn each_surface_uses_its_own_bounds_and_each_texture_syncs_once_a_frame() -> Result<()> {
+        let mut renderer = D3D11HeadlessRenderer::new()?;
+        let red = renderer.create_shared_texture(device_size(8, 8))?;
+        let green = renderer.create_shared_texture(device_size(8, 8))?;
+        let writer = SecondDevice::on_adapter(adapter_luid(&red))?;
+        let opened_red = OpenedSharedTexture::open(&writer, &red)?;
+        let opened_green = OpenedSharedTexture::open(&writer, &green)?;
+        opened_red.write_clear(&writer, &red, [1.0, 0.0, 0.0, 1.0])?;
+        opened_green.write_clear(&writer, &green, [0.0, 1.0, 0.0, 1.0])?;
+
+        let mut scene = Scene::default();
+        for (x, texture) in [(0.0, &red), (8.0, &green), (16.0, &red)] {
+            let bounds = scaled_bounds(x, 0.0, 8.0, 8.0);
+            scene.insert_primitive(surface_primitive(bounds, bounds, 1.0, texture));
+        }
+        scene.finish();
+
+        let image = renderer.render_scene_to_image(&scene, device_size(32, 8))?;
+        assert_eq!(pixel_at(&image, 4, 4), [0, 0, 255, 255]);
+        assert_eq!(pixel_at(&image, 12, 4), [0, 255, 0, 255]);
+        assert_eq!(pixel_at(&image, 20, 4), [0, 0, 255, 255]);
+        assert_eq!(pixel_at(&image, 28, 4), [0, 0, 0, 255]);
+
+        // The write signalled 1 and the frame signalled 2, though `red` is painted twice.
+        let sync = opened_red.write_clear(&writer, &red, [1.0, 0.0, 0.0, 1.0])?;
+        assert_eq!((sync.wait_for, sync.signal), (2, 3));
+        Ok(())
+    }
+
+    #[test]
+    fn each_read_and_write_waits_for_the_one_before() -> Result<()> {
         let mut renderer = D3D11HeadlessRenderer::new()?;
         let texture = renderer.create_shared_texture(device_size(16, 16))?;
         let writer = SecondDevice::on_adapter(adapter_luid(&texture))?;
@@ -690,30 +755,15 @@ mod tests {
         scene.insert_primitive(surface_primitive(bounds, bounds, 1.0, &texture));
         scene.finish();
 
-        let s1 = opened.write_clear(&writer, &texture, [1.0, 0.0, 0.0, 1.0])?;
-        assert_eq!(s1.wait_for, 0);
-        assert_eq!(s1.signal, 1);
-
-        renderer.render_scene_to_image(&scene, device_size(16, 16))?;
-
-        let mut failed_sync = None;
-        let _ = texture.write::<()>(|sync| {
-            failed_sync = Some(sync);
-            Err(anyhow!("abort write"))
-        });
-        let s2 = failed_sync.expect("closure should run");
-        assert!(s2.wait_for > s1.signal);
-        assert!(s2.signal > s2.wait_for);
-
-        let s3 = opened.write_clear(&writer, &texture, [0.0, 1.0, 0.0, 1.0])?;
-        assert_eq!(s3.wait_for, s2.wait_for);
-        assert!(s3.signal > s2.signal);
-
-        renderer.render_scene_to_image(&scene, device_size(16, 16))?;
-
-        let s4 = opened.write_clear(&writer, &texture, [0.0, 0.0, 1.0, 1.0])?;
-        assert!(s4.wait_for > s3.signal);
-        assert!(s4.signal > s4.wait_for);
+        let mut values = Vec::new();
+        for frames_before_write in [0, 0, 1, 2] {
+            for _ in 0..frames_before_write {
+                renderer.render_scene_to_image(&scene, device_size(16, 16))?;
+            }
+            let sync = opened.write_clear(&writer, &texture, [1.0, 0.0, 0.0, 1.0])?;
+            values.push((sync.wait_for, sync.signal));
+        }
+        assert_eq!(values, [(0, 1), (1, 2), (3, 4), (6, 7)]);
         Ok(())
     }
 }

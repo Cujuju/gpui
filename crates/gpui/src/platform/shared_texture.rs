@@ -10,7 +10,7 @@ use crate::{DevicePixels, Size};
 /// before writing to the texture, and signal `signal` after writing completes.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct SharedTextureSync {
-    /// Fence value GPUI will signal when it finishes reading the previous frame (0 if none).
+    /// Fence value signalled by the last read or write before this one (0 if none).
     pub wait_for: u64,
     /// Fence value the writer must signal on the GPU once the new frame is complete.
     pub signal: u64,
@@ -40,17 +40,18 @@ pub trait PlatformSharedTexture {
     /// Size of the texture in device pixels.
     fn size(&self) -> Size<DevicePixels>;
 
-    /// Whether the texture can no longer be used (device lost or writer device removed).
+    /// Whether the texture can no longer be used. See [`SharedTexture::is_lost`].
     fn is_lost(&self) -> bool;
 
     /// Platform handles for importing the texture and fence on another device.
     fn handles(&self) -> SharedTextureHandles<'_>;
 
-    /// Claims the next fence value to signal and returns the value to wait on.
+    /// Starts a write. The texture is lost until `finish_write`, as the writer's GPU work
+    /// may be only partly submitted.
     fn begin_write(&self) -> SharedTextureSync;
 
-    /// Publishes `signal` as the latest written frame after GPU submission succeeds.
-    fn finish_write(&self, signal: u64);
+    /// Publishes the frame of the write in progress after its GPU submission succeeds.
+    fn finish_write(&self);
 
     /// Downcast hook for the owning renderer.
     fn as_any(&self) -> &dyn Any;
@@ -75,7 +76,8 @@ impl SharedTexture {
         self.0.size()
     }
 
-    /// The device was lost, or the writer's device was removed. Create a new texture.
+    /// Whether the texture is no longer drawn, so that a new one must be created: GPUI
+    /// replaced its device, the writer's device was removed, or a [`Self::write`] failed.
     pub fn is_lost(&self) -> bool {
         self.0.is_lost()
     }
@@ -91,11 +93,17 @@ impl SharedTexture {
     /// touching the texture and signals `sync.signal` after.
     ///
     /// Publishes the frame only when `write` returns `Ok`. Returning `Ok` without
-    /// signalling `sync.signal` on the GPU freezes the window.
+    /// signalling `sync.signal` on the GPU freezes the window. If `write` fails or
+    /// panics, the texture is lost, because GPUI cannot tell what was submitted.
+    ///
+    /// Removing a D3D12 device completes its fences. A writer on another API must signal
+    /// `sync.signal` itself after losing its device, or the window freezes.
+    ///
+    /// This does not schedule a redraw. Refresh the window if it is not already drawing.
     pub fn write<T>(&self, write: impl FnOnce(SharedTextureSync) -> Result<T>) -> Result<T> {
-        let sync = self.0.begin_write();
-        let result = write(sync)?;
-        self.0.finish_write(sync.signal);
+        anyhow::ensure!(!self.is_lost(), "shared texture is lost");
+        let result = write(self.0.begin_write())?;
+        self.0.finish_write();
         Ok(result)
     }
 

@@ -1,4 +1,5 @@
 use std::{
+    cell::Cell,
     ops::Range,
     rc::Rc,
     slice,
@@ -134,6 +135,8 @@ pub(crate) struct DirectXRendererDevices {
     pub(crate) device_context: ID3D11DeviceContext,
     device_context1: Option<ID3D11DeviceContext1>,
     device_context4: Option<ID3D11DeviceContext4>,
+    /// Set when the renderer moves to new devices, which these may outlive in shared textures.
+    pub(crate) retired: Rc<Cell<bool>>,
     dxgi_device: Option<IDXGIDevice>,
     annotation: Option<ID3DUserDefinedAnnotation>,
 }
@@ -220,6 +223,7 @@ impl DirectXRendererDevices {
             device_context: device_context.clone(),
             device_context1,
             device_context4,
+            retired: Rc::default(),
             dxgi_device,
             annotation,
         })
@@ -323,7 +327,7 @@ impl D3D11Renderer {
             devices.device_context4.is_some(),
             "shared textures require ID3D11DeviceContext4"
         );
-        let texture = D3D11SharedTexture::new(&devices.device, &devices.adapter, size)?;
+        let texture = D3D11SharedTexture::new(devices, size)?;
         Ok(SharedTexture::new(Rc::new(texture)))
     }
 
@@ -457,7 +461,9 @@ impl D3D11Renderer {
 
         self.resources.take();
         self.direct_composition.take();
-        self.devices.take();
+        if let Some(devices) = self.devices.take() {
+            devices.retired.set(true);
+        }
 
         #[cfg(debug_assertions)]
         if let Some(device) = old_device {
@@ -556,7 +562,7 @@ impl D3D11Renderer {
                         continue;
                     }
                     // SAFETY: `d3d_texture` belongs to `devices.device` and is not lost.
-                    unsafe { context4.Wait(d3d_texture.fence(), d3d_texture.last_written()) }
+                    unsafe { context4.Wait(d3d_texture.fence(), d3d_texture.last_signal()) }
                         .context("waiting on shared texture fence")?;
                     waited_textures.push(texture.clone());
                 }
@@ -583,10 +589,10 @@ impl D3D11Renderer {
             let Some(d3d_texture) = texture.as_any().downcast_ref::<D3D11SharedTexture>() else {
                 continue;
             };
-            let signal = d3d_texture.take_next_value();
+            let signal = d3d_texture.last_signal() + 1;
             // SAFETY: `d3d_texture` was waited on by `context4` in this frame.
             match unsafe { context4.Signal(d3d_texture.fence(), signal) } {
-                Ok(()) => d3d_texture.set_last_read(signal),
+                Ok(()) => d3d_texture.set_last_signal(signal),
                 Err(error) if first_error.is_none() => {
                     first_error =
                         Some(anyhow::Error::from(error).context("signalling shared texture fence"));
