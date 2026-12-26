@@ -3,6 +3,7 @@ mod deprecated;
 mod keyboard;
 mod keystroke;
 mod platform_info;
+mod shared_texture;
 
 cfg_select! {
     all(any(target_os = "linux", target_os = "freebsd"), feature = "x11") => {
@@ -70,6 +71,7 @@ pub use headless::HeadlessWindows;
 pub use keyboard::*;
 pub use keystroke::*;
 pub use platform_info::{OperatingSystem, PlatformInfo, PlatformTarget};
+pub use shared_texture::*;
 #[cfg(all(feature = "bench-support", not(any(test, feature = "test-support"))))]
 pub(crate) use test::TestPlatform;
 #[cfg(any(test, feature = "test-support"))]
@@ -1465,6 +1467,9 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas>;
     fn is_subpixel_rendering_supported(&self) -> bool;
     fn gpu_specs(&self) -> Option<GpuSpecs>;
+    fn create_shared_texture(&self, _size: Size<DevicePixels>) -> Result<SharedTexture> {
+        anyhow::bail!("shared textures are unsupported on this platform")
+    }
 
     fn show_window_menu(&self, _position: Point<Pixels>) {}
     fn window_controls(&self) -> WindowControls {

@@ -9,7 +9,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     AtlasTextureId, AtlasTile, Background, Bounds, Corners, Edges, Hsla, Path, PathCurve, PathTile,
-    Pixels, Point, ScaledPixels, TimedTransformation, TransformationMatrix, path::PathTiles,
+    Pixels, Point, ScaledPixels, SurfaceSource, TimedTransformation, TransformationMatrix,
+    path::PathTiles,
 };
 use smallvec::SmallVec;
 use std::{
@@ -1221,8 +1222,8 @@ pub struct PaintSurface {
     pub order: DrawOrder,
     pub bounds: Bounds<ScaledPixels>,
     pub content_mask: ContentMask<ScaledPixels>,
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
-    pub image_buffer: objc2_core_foundation::CFRetained<objc2_core_video::CVPixelBuffer>,
+    pub opacity: f32,
+    pub source: SurfaceSource,
 }
 
 impl From<PaintSurface> for Primitive {

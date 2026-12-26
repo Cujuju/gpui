@@ -1544,6 +1544,10 @@ impl PlatformWindow for WindowsWindow {
         self.state.renderer.borrow().gpu_specs()
     }
 
+    fn create_shared_texture(&self, size: Size<DevicePixels>) -> Result<gpui::SharedTexture> {
+        self.state.renderer.borrow().create_shared_texture(size)
+    }
+
     fn update_ime_position(&self, bounds: Bounds<Pixels>) {
         let scale_factor = self.state.scale_factor.get();
         let caret_position = POINT {

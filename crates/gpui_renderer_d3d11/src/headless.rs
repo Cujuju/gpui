@@ -43,7 +43,24 @@ impl D3D11HeadlessRenderer {
         );
         self.renderer.try_resize(size)?;
         self.renderer.render(scene, CLEAR_COLOR)?;
+        self.renderer.flush();
         self.renderer.check_device()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn create_shared_texture(
+        &self,
+        size: Size<DevicePixels>,
+    ) -> Result<gpui::SharedTexture> {
+        self.renderer.create_shared_texture(size)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn handle_device_lost(&mut self) -> Result<()> {
+        let devices = DirectXDevices::new().context("Recreating DirectX devices")?;
+        self.renderer.handle_device_lost(&devices)?;
+        self.renderer.mark_drawable();
+        Ok(())
     }
 
     #[cfg(test)]

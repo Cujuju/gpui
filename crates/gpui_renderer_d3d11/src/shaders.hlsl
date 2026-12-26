@@ -1425,3 +1425,49 @@ float4 polychrome_sprite_fragment(PolychromeSpriteFragmentInput input): SV_Targe
     color.a *= input.opacity * saturate(0.5 - distance);
     return color;
 }
+
+/*
+**
+**              Surfaces
+**
+*/
+
+struct Surface {
+    Bounds bounds;
+    Bounds content_mask;
+    float opacity;
+    uint3 pad;
+};
+
+struct SurfaceFragmentInput {
+    float4 position: SV_Position;
+    float2 tex_coord: TEXCOORD0;
+    nointerpolation float opacity: TEXCOORD1;
+    nointerpolation float4 texel_centers: TEXCOORD2;
+};
+
+StructuredBuffer<Surface> surfaces: register(t1);
+
+SurfaceFragmentInput surface_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_InstanceID) {
+    float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
+    uint surface_id = batch_start_index + instance_id;
+    Surface surface = surfaces[surface_id];
+    ClippedVertex vertex = clip_to_mask(unit_vertex, surface.bounds, surface.content_mask);
+
+    float2 texture_size;
+    t_sprite.GetDimensions(texture_size.x, texture_size.y);
+    float2 half_texel = 0.5 / texture_size;
+
+    SurfaceFragmentInput output;
+    output.position = to_device_position_impl(vertex.position);
+    output.tex_coord = vertex.unit_vertex;
+    output.opacity = surface.opacity;
+    output.texel_centers = float4(half_texel, 1.0 - half_texel);
+    return output;
+}
+
+float4 surface_fragment(SurfaceFragmentInput input): SV_Target {
+    float2 tex_coord = clamp(input.tex_coord, input.texel_centers.xy, input.texel_centers.zw);
+    float4 color = t_sprite.Sample(s_sprite, tex_coord);
+    return color * input.opacity;
+}
