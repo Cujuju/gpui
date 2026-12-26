@@ -8,10 +8,11 @@ use std::borrow::Cow;
 use anyhow::{Context as _, Result};
 use gpui::{
     AtlasKey, AtlasTile, Background, BgraImage, BorderStyle, Bounds, ColorSpace, ContentMask,
-    Corners, DevicePixels, Edges, Hsla, ImageId, MonochromeSprite, PlatformAtlas,
-    PlatformHeadlessRenderer, Point, PolychromeSprite, Quad, RenderImageParams, RenderSvgParams,
-    ScaledPixels, Scene, SharedString, Size, TransformationMatrix, linear_color_stop,
-    linear_gradient,
+    Corners, DevicePixels, Edges, GradientRadius, Hsla, ImageId, MonochromeSprite, PaintedPath,
+    PathBuilder, PlatformAtlas, PlatformHeadlessRenderer, Point, PolychromeSprite, Quad,
+    RenderImageParams, RenderSvgParams, ScaledPixels, Scene, SharedString, Size,
+    TransformationMatrix, linear_color_stop, linear_gradient, linear_gradient_with_stops, point,
+    px, radial_gradient, rgb, size,
 };
 
 /// Channels may differ by this much from the expected value, so the assertions hold across
@@ -146,6 +147,140 @@ fn gradient_preserves_hard_stop_order() -> Result<()> {
         assert_pixel(&image, 42, 2, BLUE);
         assert_pixel(&image, 43, 2, BLUE);
     }
+    Ok(())
+}
+
+#[test]
+fn gradient_interpolates_between_each_pair_of_stops() -> Result<()> {
+    let mut renderer = headless_renderer()?;
+    // Ends beyond the last stop, with a hard edge from green to white in the middle.
+    let background = linear_gradient_with_stops(
+        90.,
+        [
+            linear_color_stop(gpui::red(), 0.),
+            linear_color_stop(rgb(0x00ff00), 0.5),
+            linear_color_stop(gpui::white(), 0.5),
+            linear_color_stop(gpui::blue(), 0.75),
+        ],
+    );
+    let image = render_gradient(renderer.as_mut(), 100, 5, background)?;
+    assert_pixel(&image, 0, 2, [252, 3, 0, 255]);
+    assert_pixel(&image, 25, 2, [125, 130, 0, 255]);
+    assert_pixel(&image, 49, 2, [3, 252, 0, 255]);
+    assert_pixel(&image, 50, 2, [250, 250, 255, 255]);
+    assert_pixel(&image, 62, 2, [128, 128, 255, 255]);
+    assert_pixel(&image, 75, 2, BLUE);
+    assert_pixel(&image, 99, 2, BLUE);
+    Ok(())
+}
+
+#[test]
+fn gradient_uses_every_stop() -> Result<()> {
+    let mut renderer = headless_renderer()?;
+    let stops = std::array::from_fn::<_, { gpui::MAX_GRADIENT_STOPS }, _>(|index| {
+        let color = if index % 2 == 0 {
+            gpui::red()
+        } else {
+            gpui::blue()
+        };
+        linear_color_stop(color, index as f32 / 8.)
+    });
+    let background = linear_gradient_with_stops(90., stops);
+    // Each stop is at the center of a pixel.
+    let image = render_gradient(renderer.as_mut(), 80, 5, background)?;
+    for index in 0..stops.len() {
+        // 0.05 of the way from this stop to the next.
+        let expected = match index {
+            7 => BLUE,
+            index if index % 2 == 0 => [242, 0, 13, 255],
+            _ => [13, 0, 242, 255],
+        };
+        assert_pixel(&image, index * 10, 2, expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn radial_gradient_keeps_its_shape_in_any_box() -> Result<()> {
+    let mut renderer = headless_renderer()?;
+    let stops = [
+        linear_color_stop(gpui::red(), 0.),
+        linear_color_stop(gpui::blue(), 1.),
+    ];
+    let center = point(0.5, 0.5);
+    let halfway = [128, 0, 128, 255];
+
+    let circle = radial_gradient(center, GradientRadius::Circle(0.5), stops);
+    let image = render_gradient(renderer.as_mut(), 161, 81, circle)?;
+    assert_pixel(&image, 80, 40, RED);
+    for (x, y) in [(60, 40), (100, 40), (80, 20), (80, 60)] {
+        assert_pixel(&image, x, y, [129, 0, 126, 255]);
+    }
+    assert_pixel(&image, 20, 40, BLUE);
+
+    let ellipse = radial_gradient(center, GradientRadius::Ellipse(size(0.5, 0.5)), stops);
+    let image = render_gradient(renderer.as_mut(), 161, 81, ellipse)?;
+    assert_pixel(&image, 80, 40, RED);
+    for (x, y) in [(40, 40), (120, 40), (80, 20), (80, 60)] {
+        assert_pixel(&image, x, y, halfway);
+    }
+    assert_pixel(&image, 0, 0, BLUE);
+    Ok(())
+}
+
+#[test]
+fn radial_gradient_follows_its_center_and_stops() -> Result<()> {
+    let mut renderer = headless_renderer()?;
+    let stops = [
+        linear_color_stop(gpui::red(), 0.25),
+        linear_color_stop(rgb(0x00ff00), 0.5),
+        linear_color_stop(gpui::blue(), 0.5),
+    ];
+    let corner = radial_gradient(point(0., 0.), GradientRadius::Circle(1.), stops);
+    let image = render_gradient(renderer.as_mut(), 80, 80, corner)?;
+    assert_pixel(&image, 0, 0, RED);
+    assert_pixel(&image, 19, 0, RED);
+    assert_pixel(&image, 29, 0, [134, 121, 0, 255]);
+    assert_pixel(&image, 0, 41, BLUE);
+    assert_pixel(&image, 79, 79, BLUE);
+
+    for radius in [0., -1.] {
+        let empty = radial_gradient(point(0.5, 0.5), GradientRadius::Circle(radius), stops);
+        let image = render_gradient(renderer.as_mut(), 9, 9, empty)?;
+        assert_pixel(&image, 4, 4, BLUE);
+    }
+    Ok(())
+}
+
+#[test]
+fn paths_draw_radial_gradients_relative_to_their_bounds() -> Result<()> {
+    let mut renderer = headless_renderer()?;
+    let background = radial_gradient(
+        point(0.5, 0.5),
+        GradientRadius::Circle(0.5),
+        [
+            linear_color_stop(gpui::red(), 0.5),
+            linear_color_stop(gpui::blue(), 0.5),
+        ],
+    );
+    let mut path = PathBuilder::fill();
+    path.move_to(point(px(10.), px(10.)));
+    for (x, y) in [(50., 10.), (50., 50.), (10., 50.)] {
+        path.line_to(point(px(x), px(y)));
+    }
+    path.close();
+    let path = path.build()?;
+    let mask = ContentMask {
+        bounds: Bounds::new(point(px(0.), px(0.)), size(px(60.), px(60.))),
+    };
+    let mut scene = Scene::default();
+    scene.insert_primitive(PaintedPath::new(path, 1., mask, background));
+    scene.finish();
+    let image = renderer.render_scene_to_image(&scene, device_size(60, 60))?;
+    assert_pixel(&image, 30, 30, RED);
+    assert_pixel(&image, 21, 30, RED);
+    assert_pixel(&image, 18, 30, BLUE);
+    assert_pixel(&image, 12, 12, BLUE);
     Ok(())
 }
 

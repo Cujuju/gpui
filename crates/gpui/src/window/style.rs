@@ -46,11 +46,9 @@ impl Style {
                     | BackgroundTag::PatternSlash
                     | BackgroundTag::Checkerboard => color.solid,
 
-                    BackgroundTag::LinearGradient => color
-                        .colors
-                        .first()
-                        .map(|stop| stop.color)
-                        .unwrap_or_default(),
+                    BackgroundTag::LinearGradient
+                    | BackgroundTag::CircularGradient
+                    | BackgroundTag::EllipticalGradient => color.stops.first_color(),
                 },
                 None => Hsla::default(),
             };

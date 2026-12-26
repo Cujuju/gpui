@@ -2962,9 +2962,9 @@ impl RenderingParameters {
 mod tests {
     use super::*;
     use gpui::{
-        BorderStyle, ColorSpace, ContentMask, Corners, Edges, Hsla, MonochromeSprite, PathCurve,
-        PathPaint, PathTile, Point, PolychromeSprite, Quad, Shadow, Size, SubpixelSprite,
-        Underline, linear_color_stop, linear_gradient,
+        BorderStyle, ColorSpace, ContentMask, Corners, Edges, Hsla, MAX_GRADIENT_STOPS,
+        MonochromeSprite, PathCurve, PathPaint, PathTile, Point, PolychromeSprite, Quad, Shadow,
+        Size, SubpixelSprite, Underline, linear_color_stop, radial_gradient, rgba,
     };
     #[cfg(target_os = "linux")]
     use gpui::{DevicePixels, PlatformHeadlessRenderer, Scene};
@@ -3129,11 +3129,11 @@ mod tests {
 
     #[test]
     fn webgl_record_sizes_match_shader_word_strides() {
-        assert_eq!(std::mem::size_of::<Quad>(), 40 * 4);
+        assert_eq!(std::mem::size_of::<Quad>(), 48 * 4);
         assert_eq!(std::mem::size_of::<Shadow>(), 28 * 4);
         assert_eq!(std::mem::size_of::<PathTile>(), 14 * 4);
         assert_eq!(std::mem::size_of::<PathCurve>(), 10 * 4);
-        assert_eq!(std::mem::size_of::<PathPaint>(), 28 * 4);
+        assert_eq!(std::mem::size_of::<PathPaint>(), 36 * 4);
         assert_eq!(std::mem::size_of::<Underline>(), 16 * 4);
         assert_eq!(std::mem::size_of::<MonochromeSprite>(), 28 * 4);
         assert_eq!(std::mem::size_of::<SubpixelSprite>(), 28 * 4);
@@ -3167,26 +3167,15 @@ mod tests {
                     },
                 },
             },
-            background: linear_gradient(
-                11.0,
-                linear_color_stop(
-                    Hsla {
-                        h: 12.0,
-                        s: 13.0,
-                        l: 14.0,
-                        a: 15.0,
-                    },
-                    16.0,
-                ),
-                linear_color_stop(
-                    Hsla {
-                        h: 17.0,
-                        s: 18.0,
-                        l: 19.0,
-                        a: 20.0,
-                    },
-                    21.0,
-                ),
+            background: radial_gradient(
+                Point { x: 11.0, y: 12.0 },
+                gpui::GradientRadius::Ellipse(Size {
+                    width: 13.0,
+                    height: 14.0,
+                }),
+                std::array::from_fn::<_, MAX_GRADIENT_STOPS, _>(|index| {
+                    linear_color_stop(rgba(0x010203ff + index as u32), 15.0 + index as f32)
+                }),
             )
             .color_space(ColorSpace::Oklab),
             border_color: Hsla {
@@ -3211,51 +3200,17 @@ mod tests {
 
         let bytes = unsafe { WgpuRendererCore::instance_bytes(std::slice::from_ref(&quad)) };
         let words: &[u32] = bytemuck::cast_slice(bytes);
-        assert_eq!(
-            words,
-            &[
-                41,
-                1,
-                1.0_f32.to_bits(),
-                2.0_f32.to_bits(),
-                3.0_f32.to_bits(),
-                4.0_f32.to_bits(),
-                5.0_f32.to_bits(),
-                6.0_f32.to_bits(),
-                7.0_f32.to_bits(),
-                8.0_f32.to_bits(),
-                1,
-                1,
-                0,
-                0,
-                0,
-                0,
-                11.0_f32.to_bits(),
-                12.0_f32.to_bits(),
-                13.0_f32.to_bits(),
-                14.0_f32.to_bits(),
-                15.0_f32.to_bits(),
-                16.0_f32.to_bits(),
-                17.0_f32.to_bits(),
-                18.0_f32.to_bits(),
-                19.0_f32.to_bits(),
-                20.0_f32.to_bits(),
-                21.0_f32.to_bits(),
-                0,
-                22.0_f32.to_bits(),
-                23.0_f32.to_bits(),
-                24.0_f32.to_bits(),
-                25.0_f32.to_bits(),
-                26.0_f32.to_bits(),
-                27.0_f32.to_bits(),
-                28.0_f32.to_bits(),
-                29.0_f32.to_bits(),
-                30.0_f32.to_bits(),
-                31.0_f32.to_bits(),
-                32.0_f32.to_bits(),
-                33.0_f32.to_bits(),
-            ]
+        let mut expected = vec![41, 1];
+        expected.extend((1..=8).map(|value| (value as f32).to_bits()));
+        expected.extend([5, 1, 0, 0, 0, 0]);
+        expected.extend((11..=14).map(|value| (value as f32).to_bits()));
+        expected.extend((0..8).map(|index| 0x010203ff + index));
+        expected.extend(
+            (15..=22)
+                .chain(22..=33)
+                .map(|value| (value as f32).to_bits()),
         );
+        assert_eq!(words, expected);
     }
 
     #[test]

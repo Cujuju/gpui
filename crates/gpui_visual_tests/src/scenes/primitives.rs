@@ -2,11 +2,12 @@
 
 use gpui::{
     AnyElement, App, Background, BorderStyle, Bounds, BoxShadow, ColorSpace, Corners, Edges,
-    FillOptions, FillRule, Hsla, ImageSource, InteractiveElement as _, IntoElement, ObjectFit,
-    ParentElement as _, PathBuilder, PathStyle, Pixels, ScrollHandle,
+    FillOptions, FillRule, GradientRadius, Hsla, ImageSource, InteractiveElement as _, IntoElement,
+    ObjectFit, ParentElement as _, PathBuilder, PathStyle, Pixels, ScrollHandle,
     StatefulInteractiveElement as _, StrikethroughStyle, Styled as _, StyledImage as _,
     UnderlineStyle, Window, checkerboard, div, hsla, img, linear_color_stop, linear_gradient,
-    pattern_slash, point, px, quad, rgb, size, svg, transparent_black,
+    linear_gradient_with_stops, pattern_slash, point, px, quad, radial_gradient, rgb, size, svg,
+    transparent_black,
 };
 
 use crate::{
@@ -343,8 +344,11 @@ pub(crate) fn gradients() -> SceneSpec {
          ramp. The last two rows repeat the sRGB ramp in wide and tall rectangles. Diagonal \
          bands must stay at 45° instead of stretching to follow the box's diagonal. \
          Below the grid, long strips between nearby dark and light grays reveal banding, \
-         and red to green has a muddy brown middle in sRGB and a yellow one in Oklab.",
-        size(px(780.), px(1114.)),
+         and red to green has a muddy brown middle in sRGB and a yellow one in Oklab. \
+         A strip with several stops runs evenly through the spectrum, then turns white at a \
+         hard edge. The last row is radial: a circle that stays round in a wide box, an ellipse \
+         that fills it, a circle centered on the top left corner, and rings with hard edges.",
+        size(px(780.), px(1244.)),
         |palette, _, cx| {
             let palette = *palette;
             element_view(cx, move |_, _| {
@@ -451,6 +455,64 @@ pub(crate) fn gradients() -> SceneSpec {
                         "red → green, Oklab",
                         two_stop(90., red, green, ColorSpace::Oklab),
                     ))
+                    .child(strip(
+                        "seven stops, hard edge to white",
+                        linear_gradient_with_stops(
+                            90.,
+                            [
+                                linear_color_stop(red, 0.),
+                                linear_color_stop(rgb(0xffff00), 0.2),
+                                linear_color_stop(green, 0.4),
+                                linear_color_stop(rgb(0x00ffff), 0.6),
+                                linear_color_stop(blue, 0.8),
+                                linear_color_stop(rgb(0xff00ff), 0.95),
+                                linear_color_stop(rgb(0xffffff), 0.95),
+                            ],
+                        ),
+                    ))
+                    .child(
+                        div().flex().gap_4().children(
+                            [
+                                radial_gradient(
+                                    point(0.5, 0.5),
+                                    GradientRadius::Circle(0.5),
+                                    [linear_color_stop(red, 0.), linear_color_stop(blue, 1.)],
+                                ),
+                                radial_gradient(
+                                    point(0.5, 0.5),
+                                    GradientRadius::Ellipse(size(0.5, 0.5)),
+                                    [linear_color_stop(red, 0.), linear_color_stop(blue, 1.)],
+                                ),
+                                radial_gradient(
+                                    point(0., 0.),
+                                    GradientRadius::Circle(1.),
+                                    [
+                                        linear_color_stop(accent, 0.),
+                                        linear_color_stop(accent.opacity(0.), 1.),
+                                    ],
+                                ),
+                                radial_gradient(
+                                    point(0.5, 0.5),
+                                    GradientRadius::Circle(0.5),
+                                    [
+                                        linear_color_stop(red, 0.33),
+                                        linear_color_stop(green, 0.33),
+                                        linear_color_stop(green, 0.66),
+                                        linear_color_stop(blue, 0.66),
+                                    ],
+                                ),
+                            ]
+                            .map(|background| {
+                                shape(160., 56., move |bounds, window, _| {
+                                    window.paint_quad(filled(
+                                        bounds,
+                                        Corners::default(),
+                                        background,
+                                    ));
+                                })
+                            }),
+                        ),
+                    )
             })
         },
     )

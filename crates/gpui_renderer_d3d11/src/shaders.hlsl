@@ -47,28 +47,36 @@ struct Hsla {
     float a;
 };
 
-struct LinearColorStop {
-    Hsla color;
-    float percentage;
+// Must match `MAX_GRADIENT_STOPS` in gpui's color.rs.
+static const uint MAX_GRADIENT_STOPS = 8;
+
+struct GradientStops {
+    // sRGB colors as 0xRRGGBBAA, with the last stop repeated to fill the array.
+    uint colors[MAX_GRADIENT_STOPS];
+    // Never decreasing.
+    float positions[MAX_GRADIENT_STOPS];
 };
 
 struct Background {
     // 0u is Solid
     // 1u is LinearGradient
     // 2u is PatternSlash
+    // 3u is Checkerboard
+    // 4u is CircularGradient
+    // 5u is EllipticalGradient
     uint tag;
     // 0u is sRGB color
     // 1u is Oklab color
     uint color_space;
     Hsla solid;
-    float gradient_angle_or_pattern_height;
-    LinearColorStop colors[2];
-    uint pad;
+    // Described at `Background::geometry` in gpui's color.rs.
+    float4 geometry;
+    GradientStops stops;
 };
 
 struct PreparedBackground {
-    nointerpolation float4 color0: COLOR1;
-    nointerpolation float4 color1: COLOR2;
+    // Unused by gradients.
+    nointerpolation float4 color: COLOR1;
     nointerpolation uint tag: TEXCOORD2;
 };
 
@@ -313,22 +321,67 @@ float quad_sdf(float2 pt, Bounds bounds, Corners corner_radii) {
 PreparedBackground prepare_background(Background background) {
     PreparedBackground output;
     output.tag = background.tag;
-    output.color1 = float4(0.0, 0.0, 0.0, 0.0);
+    output.color = hsla_to_rgba(background.solid);
+    return output;
+}
 
-    if (background.tag == 1) {
-        output.color0 = hsla_to_rgba(background.colors[0].color);
-        output.color1 = hsla_to_rgba(background.colors[1].color);
-        // Interpolating in Oklab means converting the endpoints once rather
-        // than at every stop evaluation.
-        if (background.color_space == 1) {
-            output.color0 = srgb_to_oklab(output.color0);
-            output.color1 = srgb_to_oklab(output.color1);
+bool is_gradient(uint background_tag) {
+    return background_tag == 1u || background_tag == 4u || background_tag == 5u;
+}
+
+// Returns the position along the gradient, on the scale of the stop positions.
+float gradient_progress(Background background, Bounds bounds, float2 position) {
+    if (background.tag == 1u) {
+        // -90 degrees to match the CSS gradient angle.
+        float radians = (fmod(background.geometry.x, 360.0) - 90.0) * (M_PI_F / 180.0);
+        float2 direction = float2(cos(radians), sin(radians));
+        float extent = dot(abs(direction), bounds.size);
+        if (extent <= 0.0) {
+            return background.stops.positions[0];
         }
-    } else {
-        output.color0 = hsla_to_rgba(background.solid);
+        float2 center = bounds.origin + bounds.size * 0.5;
+        return 0.5 + dot(position - center, direction) / extent;
     }
 
-    return output;
+    float2 radius = background.tag == 4u
+        ? background.geometry.zz * min(bounds.size.x, bounds.size.y)
+        : background.geometry.zw * bounds.size;
+    if (min(radius.x, radius.y) <= 0.0) {
+        return background.stops.positions[MAX_GRADIENT_STOPS - 1u];
+    }
+    float2 center = bounds.origin + background.geometry.xy * bounds.size;
+    return length((position - center) / radius);
+}
+
+float4 gradient_stop_color(uint color, uint color_space) {
+    uint4 channels = uint4(color >> 24, color >> 16, color >> 8, color) & 0xFFu;
+    float4 srgb = float4(channels) / 255.0;
+    if (color_space == 1u) {
+        return srgb_to_oklab(srgb);
+    }
+    return srgb;
+}
+
+float4 gradient_color(Background background, float progress) {
+    // The last stop at or before the position, so the color switches at a hard edge.
+    uint from = 0u;
+    for (uint i = 1u; i < MAX_GRADIENT_STOPS; i++) {
+        if (background.stops.positions[i] <= progress) {
+            from = i;
+        }
+    }
+    uint to = min(from + 1u, MAX_GRADIENT_STOPS - 1u);
+    float start = background.stops.positions[from];
+    float end = background.stops.positions[to];
+    float t = end > start ? saturate((progress - start) / (end - start)) : 0.0;
+    float4 color = lerp(
+        gradient_stop_color(background.stops.colors[from], background.color_space),
+        gradient_stop_color(background.stops.colors[to], background.color_space),
+        t);
+    if (background.color_space == 1u) {
+        return oklab_to_srgb(color);
+    }
+    return color;
 }
 
 // Ordered (Bayer 4x4) dither threshold, remapped to [-1, +1].
@@ -344,43 +397,23 @@ float dither_offset(float2 position) {
 
 float4 background_color(PreparedBackground prepared, Background background, Bounds bounds,
                         float2 position) {
-    float4 color = prepared.color0;
+    float4 color = prepared.color;
     if (prepared.tag == 0u) {
+        return color;
+    }
+    if (is_gradient(prepared.tag)) {
+        color = gradient_color(background, gradient_progress(background, bounds, position));
+
+        // Dither to reduce banding in gradients (especially dark/alpha).
+        float dither = dither_offset(position);
+        color.rgb += dither * 1.0 / 255.0;
+        color.a   += dither * 1.5 / 255.0;
         return color;
     }
 
     switch (prepared.tag) {
-        case 1: {
-            // -90 degrees to match the CSS gradient angle.
-            float radians = (fmod(background.gradient_angle_or_pattern_height, 360.0) - 90.0)
-                * (M_PI_F / 180.0);
-            float2 direction = float2(cos(radians), sin(radians));
-            float extent = dot(abs(direction), bounds.size);
-            float t = 0.0;
-            if (extent > 0.0) {
-                float2 center = bounds.origin + bounds.size * 0.5;
-                float progress = 0.5 + dot(position - center, direction) / extent;
-                float start = background.colors[0].percentage;
-                float end = background.colors[1].percentage;
-                if (end > start) {
-                    t = saturate((progress - start) / (end - start));
-                } else {
-                    t = step(start, progress);
-                }
-            }
-            color = lerp(prepared.color0, prepared.color1, t);
-            if (background.color_space == 1) {
-                color = oklab_to_srgb(color);
-            }
-
-            // Dither to reduce banding in gradients (especially dark/alpha).
-            float dither = dither_offset(position);
-            color.rgb += dither * 1.0 / 255.0;
-            color.a   += dither * 1.5 / 255.0;
-            break;
-        }
         case 2: {
-            float pattern_height_encoded = background.gradient_angle_or_pattern_height;
+            float pattern_height_encoded = background.geometry.x;
             float pattern_width = (pattern_height_encoded / 65535.0) / 255.0;
             float pattern_interval = fmod(pattern_height_encoded, 65535.0) / 255.0;
             float pattern_height = pattern_width + pattern_interval;
@@ -397,7 +430,7 @@ float4 background_color(PreparedBackground prepared, Background background, Boun
         }
         case 3: {
             // checkerboard
-            float cell_size = background.gradient_angle_or_pattern_height;
+            float cell_size = background.geometry.x;
             float2 relative_position = position - bounds.origin;
             float x_index = floor(relative_position.x / cell_size);
             float y_index = floor(relative_position.y / cell_size);
@@ -540,7 +573,7 @@ QuadFragmentInput quad_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_
 
 float4 quad_fragment(QuadFragmentInput input): SV_Target {
     if ((input.quad_id & SIMPLE_PRIMITIVE_FLAG) != 0u) {
-        return input.background.color0;
+        return input.background.color;
     }
 
     Quad quad = quads[input.quad_id];
@@ -1125,7 +1158,7 @@ float4 path_tile_fragment(PathTileFragmentInput input): SV_Target {
     float2 center = floor(input.position.xy) + 0.5;
     if (input.background.tag == 0u
         && (any(center < input.curve_box.xy) || any(center > input.curve_box.zw))) {
-        return input.background.color0;
+        return input.background.color;
     }
     PathTile tile = path_tiles[input.tile_id];
     PathPaint paint = path_paints[tile.paint];

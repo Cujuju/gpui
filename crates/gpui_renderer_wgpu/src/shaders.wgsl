@@ -140,9 +140,14 @@ struct Hsla {
     a: f32,
 }
 
-struct LinearColorStop {
-    color: Hsla,
-    percentage: f32,
+// Must match `MAX_GRADIENT_STOPS` in gpui's color.rs.
+const MAX_GRADIENT_STOPS: u32 = 8u;
+
+struct GradientStops {
+    // sRGB colors as 0xRRGGBBAA, with the last stop repeated to fill the array.
+    colors: array<u32, MAX_GRADIENT_STOPS>,
+    // Never decreasing.
+    positions: array<f32, MAX_GRADIENT_STOPS>,
 }
 
 struct Background {
@@ -150,14 +155,17 @@ struct Background {
     // 1u is LinearGradient
     // 2u is PatternSlash
     // 3u is Checkerboard
+    // 4u is CircularGradient
+    // 5u is EllipticalGradient
     tag: u32,
     // 0u is sRGB color
     // 1u is Oklab color
     color_space: u32,
     solid: Hsla,
-    gradient_angle_or_pattern_height: f32,
-    colors: array<LinearColorStop, 2>,
-    pad: u32,
+    // Described at `Background::geometry` in gpui's color.rs. An array rather than a
+    // vector, which would be aligned to 16 bytes.
+    geometry: array<f32, 4>,
+    stops: GradientStops,
 }
 
 struct AtlasTextureId {
@@ -402,31 +410,80 @@ fn blend_color(color: vec4<f32>, alpha_factor: f32) -> vec4<f32> {
 
 
 struct PreparedBackground {
-    color0: vec4<f32>,
-    color1: vec4<f32>,
+    // Unused by gradients.
+    color: vec4<f32>,
     tag: u32,
 }
 
 fn prepare_background(background: Background) -> PreparedBackground {
-    var result: PreparedBackground;
-    result.tag = background.tag;
-    result.color1 = vec4<f32>(0.0);
+    return PreparedBackground(hsla_to_rgba(background.solid), background.tag);
+}
 
+fn is_gradient(background_tag: u32) -> bool {
+    return background_tag == 1u || background_tag == 4u || background_tag == 5u;
+}
+
+// Returns the position along the gradient, on the scale of the stop positions.
+fn gradient_progress(background: Background, bounds: Bounds, position: vec2<f32>) -> f32 {
+    let geometry = background.geometry;
     if (background.tag == 1u) {
-        // `hsla_to_rgba` returns sRGB, which `ColorSpace::Srgb` mixes as it is.
-        // Converting the endpoints to Oklab once avoids converting at every
-        // stop evaluation.
-        result.color0 = hsla_to_rgba(background.colors[0].color);
-        result.color1 = hsla_to_rgba(background.colors[1].color);
-        if (background.color_space == 1u) {
-            result.color0 = linear_srgb_to_oklab(srgba_to_linear(result.color0));
-            result.color1 = linear_srgb_to_oklab(srgba_to_linear(result.color1));
+        // -90 degrees to match the CSS gradient angle.
+        let radians = (geometry[0] % 360.0 - 90.0) * (M_PI_F / 180.0);
+        let direction = vec2<f32>(cos(radians), sin(radians));
+        let extent = dot(abs(direction), bounds.size);
+        if (extent <= 0.0) {
+            return background.stops.positions[0];
         }
-    } else {
-        result.color0 = hsla_to_rgba(background.solid);
+        let center = bounds.origin + bounds.size * 0.5;
+        return 0.5 + dot(position - center, direction) / extent;
     }
 
-    return result;
+    var radius = vec2<f32>(geometry[2], geometry[3]) * bounds.size;
+    if (background.tag == 4u) {
+        radius = vec2<f32>(geometry[2] * min(bounds.size.x, bounds.size.y));
+    }
+    if (min(radius.x, radius.y) <= 0.0) {
+        return background.stops.positions[MAX_GRADIENT_STOPS - 1u];
+    }
+    let center = bounds.origin + vec2<f32>(geometry[0], geometry[1]) * bounds.size;
+    return length((position - center) / radius);
+}
+
+fn gradient_stop_color(color: u32, color_space: u32) -> vec4<f32> {
+    let channels = vec4<u32>(color >> 24u, color >> 16u, color >> 8u, color) & vec4<u32>(0xFFu);
+    // `ColorSpace::Srgb` mixes the sRGB values as they are.
+    let srgb = vec4<f32>(channels) / 255.0;
+    if (color_space == 1u) {
+        return linear_srgb_to_oklab(srgba_to_linear(srgb));
+    }
+    return srgb;
+}
+
+fn gradient_color(background: Background, progress: f32) -> vec4<f32> {
+    // Only a variable can be indexed by the result of the search.
+    var stops = background.stops;
+    // The last stop at or before the position, so the color switches at a hard edge.
+    var start_index = 0u;
+    for (var i = 1u; i < MAX_GRADIENT_STOPS; i++) {
+        if (stops.positions[i] <= progress) {
+            start_index = i;
+        }
+    }
+    let end_index = min(start_index + 1u, MAX_GRADIENT_STOPS - 1u);
+    let start = stops.positions[start_index];
+    let end = stops.positions[end_index];
+    var t = 0.0;
+    if (end > start) {
+        t = saturate((progress - start) / (end - start));
+    }
+    let color = mix(
+        gradient_stop_color(stops.colors[start_index], background.color_space),
+        gradient_stop_color(stops.colors[end_index], background.color_space),
+        t);
+    if (background.color_space == 1u) {
+        return linear_to_srgba(oklab_to_linear_srgb(color));
+    }
+    return color;
 }
 
 // Ordered (Bayer 4x4) dither threshold, remapped to [-1, +1].
@@ -442,42 +499,22 @@ fn dither_offset(position: vec2<f32>) -> f32 {
 
 fn background_color(prepared: PreparedBackground, background: Background, bounds: Bounds,
     position: vec2<f32>) -> vec4<f32> {
-    var color = prepared.color0;
+    var color = prepared.color;
     if (prepared.tag == 0u) {
         return color;
     }
+    if (is_gradient(prepared.tag)) {
+        color = gradient_color(background, gradient_progress(background, bounds, position));
+
+        // Dither to reduce banding in gradients (especially dark/alpha).
+        let dither = dither_offset(position);
+        return vec4<f32>(color.rgb + dither * 1.0 / 255.0, color.a + dither * 1.5 / 255.0);
+    }
 
     switch (prepared.tag) {
-        case 1u: {
-            // -90 degrees to match the CSS gradient angle.
-            let radians = (background.gradient_angle_or_pattern_height % 360.0 - 90.0)
-                * (M_PI_F / 180.0);
-            let direction = vec2<f32>(cos(radians), sin(radians));
-            let extent = dot(abs(direction), bounds.size);
-            var t = 0.0;
-            if (extent > 0.0) {
-                let center = bounds.origin + bounds.size * 0.5;
-                let progress = 0.5 + dot(position - center, direction) / extent;
-                let start = background.colors[0].percentage;
-                let end = background.colors[1].percentage;
-                if (end > start) {
-                    t = saturate((progress - start) / (end - start));
-                } else {
-                    t = step(start, progress);
-                }
-            }
-            color = mix(prepared.color0, prepared.color1, t);
-            if (background.color_space == 1u) {
-                color = linear_to_srgba(oklab_to_linear_srgb(color));
-            }
-
-            // Dither to reduce banding in gradients (especially dark/alpha).
-            let dither = dither_offset(position);
-            color = vec4<f32>(color.rgb + dither * 1.0 / 255.0, color.a + dither * 1.5 / 255.0);
-        }
         case 2u: {
             // pattern slash
-            let pattern_height_encoded = background.gradient_angle_or_pattern_height;
+            let pattern_height_encoded = background.geometry[0];
             let pattern_width = (pattern_height_encoded / 65535.0) / 255.0;
             let pattern_interval = (pattern_height_encoded % 65535.0) / 255.0;
             let pattern_height = pattern_width + pattern_interval;
@@ -493,7 +530,7 @@ fn background_color(prepared: PreparedBackground, background: Background, bounds
         }
         case 3u: {
             // checkerboard
-            let cell_size = background.gradient_angle_or_pattern_height;
+            let cell_size = background.geometry[0];
             let relative_position = position - bounds.origin;
             let x_index = floor(relative_position.x / cell_size);
             let y_index = floor(relative_position.y / cell_size);
@@ -555,19 +592,21 @@ struct QuadVarying {
     @location(0) @interpolate(flat) border_color: vec4<f32>,
     @location(1) @interpolate(flat) quad_id: u32,
     // Inter-stage values can't be structs, so `PreparedBackground` is flattened.
-    @location(2) @interpolate(flat) background_color0: vec4<f32>,
-    @location(3) @interpolate(flat) background_color1: vec4<f32>,
-    @location(4) @interpolate(flat) background_tag: u32,
+    @location(2) @interpolate(flat) background_color: vec4<f32>,
+    // The background's tag and color space, and the border style.
+    @location(3) @interpolate(flat) styles: vec3<u32>,
+    @location(4) @interpolate(flat) background_geometry: vec4<f32>,
     // What the fragment stage needs of the instance, so that it doesn't read the
     // instance again for every pixel: where instances travel in a texture, that is a
     // dozen texel fetches a pixel, the costliest thing a frame does on a mobile GPU.
     @location(5) @interpolate(flat) bounds: vec4<f32>,
     @location(6) @interpolate(flat) corner_radii: vec4<f32>,
     @location(7) @interpolate(flat) border_widths: vec4<f32>,
-    // The gradient angle or pattern height, and the two color stops' percentages.
-    @location(8) @interpolate(flat) background_params: vec3<f32>,
-    // The background's color space and the border style.
-    @location(9) @interpolate(flat) styles: vec2<u32>,
+    // The gradient stops' colors and positions.
+    @location(8) @interpolate(flat) stop_colors0: vec4<u32>,
+    @location(9) @interpolate(flat) stop_colors1: vec4<u32>,
+    @location(10) @interpolate(flat) stop_positions0: vec4<f32>,
+    @location(11) @interpolate(flat) stop_positions1: vec4<f32>,
 }
 
 @vertex
@@ -589,23 +628,27 @@ fn vs_quad(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) insta
     let simple = !is_shaped(quad) && quad.background.tag == 0u;
     out.quad_id = instance_id | select(0u, SIMPLE_PRIMITIVE_FLAG, simple);
     let background = prepare_background(quad.background);
-    out.background_color0 = background.color0;
-    out.background_color1 = background.color1;
-    out.background_tag = background.tag;
+    out.background_color = background.color;
+    out.styles = vec3<u32>(background.tag, quad.background.color_space, quad.border_style);
+    let geometry = quad.background.geometry;
+    out.background_geometry = vec4<f32>(geometry[0], geometry[1], geometry[2], geometry[3]);
     out.bounds = vec4<f32>(quad.bounds.origin, quad.bounds.size);
     out.corner_radii = corners_to_vec4(quad.corner_radii);
     out.border_widths = vec4<f32>(quad.border_widths.top, quad.border_widths.right,
         quad.border_widths.bottom, quad.border_widths.left);
-    out.background_params = vec3<f32>(quad.background.gradient_angle_or_pattern_height,
-        quad.background.colors[0].percentage, quad.background.colors[1].percentage);
-    out.styles = vec2<u32>(quad.background.color_space, quad.border_style);
+    let colors = quad.background.stops.colors;
+    out.stop_colors0 = vec4<u32>(colors[0], colors[1], colors[2], colors[3]);
+    out.stop_colors1 = vec4<u32>(colors[4], colors[5], colors[6], colors[7]);
+    let positions = quad.background.stops.positions;
+    out.stop_positions0 = vec4<f32>(positions[0], positions[1], positions[2], positions[3]);
+    out.stop_positions1 = vec4<f32>(positions[4], positions[5], positions[6], positions[7]);
     return out;
 }
 
 @fragment
 fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
     if ((input.quad_id & SIMPLE_PRIMITIVE_FLAG) != 0u) {
-        return blend_color(input.background_color0, 1.0);
+        return blend_color(input.background_color, 1.0);
     }
 
     var quad: Quad;
@@ -613,14 +656,22 @@ fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
     quad.corner_radii = vec4_to_corners(input.corner_radii);
     quad.border_widths = Edges(input.border_widths.x, input.border_widths.y,
         input.border_widths.z, input.border_widths.w);
-    quad.border_style = input.styles.y;
-    quad.background.tag = input.background_tag;
-    quad.background.color_space = input.styles.x;
-    quad.background.gradient_angle_or_pattern_height = input.background_params.x;
-    quad.background.colors[0].percentage = input.background_params.y;
-    quad.background.colors[1].percentage = input.background_params.z;
-    let prepared = PreparedBackground(input.background_color0, input.background_color1,
-        input.background_tag);
+    quad.border_style = input.styles.z;
+    quad.background.tag = input.styles.x;
+    quad.background.color_space = input.styles.y;
+    let geometry = input.background_geometry;
+    quad.background.geometry = array<f32, 4>(geometry.x, geometry.y, geometry.z, geometry.w);
+    let colors0 = input.stop_colors0;
+    let colors1 = input.stop_colors1;
+    quad.background.stops.colors = array<u32, MAX_GRADIENT_STOPS>(
+        colors0.x, colors0.y, colors0.z, colors0.w,
+        colors1.x, colors1.y, colors1.z, colors1.w);
+    let positions0 = input.stop_positions0;
+    let positions1 = input.stop_positions1;
+    quad.background.stops.positions = array<f32, MAX_GRADIENT_STOPS>(
+        positions0.x, positions0.y, positions0.z, positions0.w,
+        positions1.x, positions1.y, positions1.z, positions1.w);
+    let prepared = PreparedBackground(input.background_color, input.styles.x);
     let background = background_color(prepared, quad.background, quad.bounds, input.position.xy);
     let unrounded = !has_rounded_corners(quad.corner_radii);
 
@@ -1204,10 +1255,9 @@ struct PathTileVarying {
     @builtin(position) position: vec4<f32>,
     @location(0) @interpolate(flat) tile_id: u32,
     // Inter-stage values can't be structs, so `PreparedBackground` is flattened.
-    @location(1) @interpolate(flat) background_color0: vec4<f32>,
-    @location(2) @interpolate(flat) background_color1: vec4<f32>,
-    @location(3) @interpolate(flat) background_tag: u32,
-    @location(4) @interpolate(flat) curve_box: vec4<f32>,
+    @location(1) @interpolate(flat) background_color: vec4<f32>,
+    @location(2) @interpolate(flat) background_tag: u32,
+    @location(3) @interpolate(flat) curve_box: vec4<f32>,
 }
 
 @vertex
@@ -1229,8 +1279,7 @@ fn vs_path_tile(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) 
     out.tile_id = instance_id;
     out.curve_box = vec4<f32>(tile.curves_top_left, tile.curves_bottom_right);
     let background = prepare_background(paint.color);
-    out.background_color0 = background.color0;
-    out.background_color1 = background.color1;
+    out.background_color = background.color;
     out.background_tag = background.tag;
     return out;
 }
@@ -1302,7 +1351,7 @@ fn fs_path_tile(input: PathTileVarying) -> @location(0) vec4<f32> {
     let center = floor(input.position.xy) + 0.5;
     if (input.background_tag == 0u
         && (any(center < input.curve_box.xy) || any(center > input.curve_box.zw))) {
-        return blend_color(input.background_color0, 1.0);
+        return blend_color(input.background_color, 1.0);
     }
     let tile = load_path_tile(input.tile_id);
     let paint = load_path_paint(tile.paint);
@@ -1336,8 +1385,7 @@ fn fs_path_tile(input: PathTileVarying) -> @location(0) vec4<f32> {
         return vec4<f32>(0.0);
     }
 
-    let prepared = PreparedBackground(input.background_color0, input.background_color1,
-        input.background_tag);
+    let prepared = PreparedBackground(input.background_color, input.background_tag);
     let color = background_color(prepared, paint.color, paint.bounds, input.position.xy);
     return blend_color(color, coverage);
 }

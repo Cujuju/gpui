@@ -1,3 +1,4 @@
+use crate::{Point, Size};
 use anyhow::{Context as _, bail};
 use gpui_util::canonical_float_bits;
 use schemars::{JsonSchema, json_schema};
@@ -748,6 +749,8 @@ pub(crate) enum BackgroundTag {
     LinearGradient = 1,
     PatternSlash = 2,
     Checkerboard = 3,
+    CircularGradient = 4,
+    EllipticalGradient = 5,
 }
 
 /// A color space for color interpolation.
@@ -774,38 +777,46 @@ impl Display for ColorSpace {
     }
 }
 
-/// A background color, which can be either a solid color or a linear gradient.
+/// The most color stops a gradient can have. Every quad stores this many, so that a
+/// [`Background`] stays `Copy` and needs no buffer of its own.
+pub const MAX_GRADIENT_STOPS: usize = 8;
+
+/// A background, which can be a solid color, a gradient or a pattern.
+///
+/// The renderers' shaders read this layout, so it has no padding.
 #[derive(Clone, Copy, Serialize, Deserialize, JsonSchema)]
 #[repr(C)]
 pub struct Background {
     pub(crate) tag: BackgroundTag,
     pub(crate) color_space: ColorSpace,
     pub(crate) solid: Hsla,
-    pub(crate) gradient_angle_or_pattern_height: f32,
-    pub(crate) colors: [LinearColorStop; 2],
-    /// Padding for alignment for repr(C) layout.
-    pad: u32,
+    /// What the values mean depends on the tag:
+    /// - `LinearGradient`: the angle in degrees.
+    /// - `CircularGradient`: the center as fractions of the box's size, then the radius as a
+    ///   fraction of its shorter side.
+    /// - `EllipticalGradient`: the center, then the radii, as fractions of the box's size.
+    /// - `PatternSlash`: the encoded stripe width and interval.
+    /// - `Checkerboard`: the cell size.
+    pub(crate) geometry: [f32; 4],
+    pub(crate) stops: GradientStops,
 }
 
 impl std::fmt::Debug for Background {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        let [x, y, width, height] = self.geometry;
         match self.tag {
             BackgroundTag::Solid => write!(f, "Solid({:?})", self.solid),
-            BackgroundTag::LinearGradient => write!(
+            BackgroundTag::LinearGradient => write!(f, "LinearGradient({x}, {:?})", self.stops),
+            BackgroundTag::CircularGradient => {
+                write!(f, "CircularGradient({x}, {y}, {width}, {:?})", self.stops)
+            }
+            BackgroundTag::EllipticalGradient => write!(
                 f,
-                "LinearGradient({}, {:?}, {:?})",
-                self.gradient_angle_or_pattern_height, self.colors[0], self.colors[1]
+                "EllipticalGradient({x}, {y}, {width}, {height}, {:?})",
+                self.stops
             ),
-            BackgroundTag::PatternSlash => write!(
-                f,
-                "PatternSlash({:?}, {})",
-                self.solid, self.gradient_angle_or_pattern_height
-            ),
-            BackgroundTag::Checkerboard => write!(
-                f,
-                "Checkerboard({:?}, {})",
-                self.solid, self.gradient_angle_or_pattern_height
-            ),
+            BackgroundTag::PatternSlash => write!(f, "PatternSlash({:?}, {x})", self.solid),
+            BackgroundTag::Checkerboard => write!(f, "Checkerboard({:?}, {x})", self.solid),
         }
     }
 }
@@ -816,17 +827,14 @@ impl PartialEq for Background {
             tag,
             color_space,
             solid,
-            gradient_angle_or_pattern_height,
-            colors,
-            pad,
+            geometry,
+            stops,
         } = self;
         *tag == other.tag
             && *color_space == other.color_space
             && *solid == other.solid
-            && canonical_float_bits(*gradient_angle_or_pattern_height)
-                == canonical_float_bits(other.gradient_angle_or_pattern_height)
-            && *colors == other.colors
-            && *pad == other.pad
+            && geometry.map(canonical_float_bits) == other.geometry.map(canonical_float_bits)
+            && *stops == other.stops
     }
 }
 
@@ -837,9 +845,8 @@ impl Default for Background {
             tag: BackgroundTag::Solid,
             solid: Hsla::default(),
             color_space: ColorSpace::default(),
-            gradient_angle_or_pattern_height: 0.0,
-            colors: [LinearColorStop::default(), LinearColorStop::default()],
-            pad: 0,
+            geometry: [0.; 4],
+            stops: GradientStops::default(),
         }
     }
 }
@@ -853,7 +860,7 @@ pub fn pattern_slash(color: impl Into<Hsla>, width: f32, interval: f32) -> Backg
     Background {
         tag: BackgroundTag::PatternSlash,
         solid: color.into(),
-        gradient_angle_or_pattern_height: height,
+        geometry: [height, 0., 0., 0.],
         ..Default::default()
     }
 }
@@ -863,7 +870,7 @@ pub fn checkerboard(color: impl Into<Hsla>, size: f32) -> Background {
     Background {
         tag: BackgroundTag::Checkerboard,
         solid: color.into(),
-        gradient_angle_or_pattern_height: size,
+        geometry: [size, 0., 0., 0.],
         ..Default::default()
     }
 }
@@ -887,21 +894,202 @@ pub fn solid_background(color: impl Into<Hsla>) -> Background {
 /// If `to` is at or before `from`, the color switches from `from` to `to` at
 /// `from`'s position.
 ///
+/// For more stops, use [`linear_gradient_with_stops`].
+///
 /// <https://developer.mozilla.org/en-US/docs/Web/CSS/gradient/linear-gradient>
 pub fn linear_gradient(
     angle: f32,
     from: impl Into<LinearColorStop>,
     to: impl Into<LinearColorStop>,
 ) -> Background {
+    linear_gradient_with_stops(angle, [from.into(), to.into()])
+}
+
+/// Creates a linear gradient background with up to [`MAX_GRADIENT_STOPS`] stops.
+///
+/// The angle and stop positions work as in [`linear_gradient`]. A stop positioned before
+/// an earlier one moves to that stop's position, which makes a hard edge, as in CSS.
+///
+/// ```
+/// use gpui::{black, blue, linear_color_stop, linear_gradient_with_stops, red};
+///
+/// let background = linear_gradient_with_stops(
+///     90.,
+///     [
+///         linear_color_stop(red(), 0.),
+///         linear_color_stop(black(), 0.3),
+///         linear_color_stop(blue(), 1.),
+///     ],
+/// );
+/// ```
+pub fn linear_gradient_with_stops(angle: f32, stops: impl Into<GradientStops>) -> Background {
     Background {
         tag: BackgroundTag::LinearGradient,
-        gradient_angle_or_pattern_height: angle,
-        colors: [from.into(), to.into()],
+        geometry: [angle, 0., 0., 0.],
+        stops: stops.into(),
         ..Default::default()
     }
 }
 
-/// A color stop in a linear gradient.
+/// The distance from a radial gradient's center to its stop position `1.`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum GradientRadius {
+    /// A circle whose radius is this fraction of the box's shorter side.
+    Circle(f32),
+    /// An ellipse whose radii are these fractions of the box's width and height.
+    Ellipse(Size<f32>),
+}
+
+/// Creates a radial gradient background with up to [`MAX_GRADIENT_STOPS`] stops.
+///
+/// `center` is a fraction of the box's size: `point(0.5, 0.5)` is its middle. Stop position
+/// `0.` is at the center and `1.` is at `radius`. Colors extend unchanged past the last
+/// stop, and a radius of zero or less fills the box with the last stop's color.
+///
+/// ```
+/// use gpui::{GradientRadius, black, linear_color_stop, point, radial_gradient, white};
+///
+/// // Touches the closest sides of the box.
+/// let background = radial_gradient(
+///     point(0.5, 0.5),
+///     GradientRadius::Circle(0.5),
+///     [linear_color_stop(white(), 0.), linear_color_stop(black(), 1.)],
+/// );
+/// ```
+///
+/// <https://developer.mozilla.org/en-US/docs/Web/CSS/gradient/radial-gradient>
+pub fn radial_gradient(
+    center: Point<f32>,
+    radius: GradientRadius,
+    stops: impl Into<GradientStops>,
+) -> Background {
+    let (tag, [width, height]) = match radius {
+        GradientRadius::Circle(radius) => (BackgroundTag::CircularGradient, [radius, 0.]),
+        GradientRadius::Ellipse(Size { width, height }) => {
+            (BackgroundTag::EllipticalGradient, [width, height])
+        }
+    };
+    Background {
+        tag,
+        geometry: [center.x, center.y, width, height],
+        stops: stops.into(),
+        ..Default::default()
+    }
+}
+
+/// Between one and [`MAX_GRADIENT_STOPS`] color stops, in order.
+///
+/// Convert an array of [`LinearColorStop`]s with `into`, which checks its length at compile
+/// time, or a slice with `try_into`. Colors are stored with 8 bits per channel.
+#[derive(Clone, Copy, Serialize, Deserialize, JsonSchema)]
+#[repr(C)]
+pub struct GradientStops {
+    /// sRGB colors as `0xRRGGBBAA`. The last stop fills the unused entries, so the shaders
+    /// need no count.
+    colors: [u32; MAX_GRADIENT_STOPS],
+    /// Never decreasing, which the shaders rely on.
+    positions: [f32; MAX_GRADIENT_STOPS],
+}
+
+impl GradientStops {
+    fn new(first: LinearColorStop, rest: &[LinearColorStop]) -> Self {
+        let pack = |color: Hsla| u32::from(Rgba::from(color));
+        let mut colors = [pack(first.color); MAX_GRADIENT_STOPS];
+        let mut positions = [first.percentage; MAX_GRADIENT_STOPS];
+        for (index, stop) in rest.iter().enumerate() {
+            let index = index + 1;
+            colors[index..].fill(pack(stop.color));
+            let position = positions[index - 1].max(stop.percentage);
+            positions[index..].fill(position);
+        }
+        Self { colors, positions }
+    }
+
+    pub(crate) fn first_color(&self) -> Hsla {
+        rgba(self.colors[0]).into()
+    }
+
+    fn opacity(mut self, factor: f32) -> Self {
+        self.colors = self
+            .colors
+            .map(|color| u32::from(rgba(color).opacity(factor)));
+        self
+    }
+
+    fn is_transparent(&self) -> bool {
+        self.colors.iter().all(|&color| rgba(color).a == 0.)
+    }
+}
+
+impl Default for GradientStops {
+    fn default() -> Self {
+        Self::new(LinearColorStop::default(), &[])
+    }
+}
+
+impl std::fmt::Debug for GradientStops {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        let Self { colors, positions } = self;
+        let mut stops = colors.iter().zip(positions).collect::<Vec<_>>();
+        stops.dedup();
+        let stops = stops
+            .into_iter()
+            .map(|(color, position)| format!("#{color:08x} {position}"))
+            .collect::<Vec<_>>();
+        write!(f, "[{}]", stops.join(", "))
+    }
+}
+
+impl PartialEq for GradientStops {
+    fn eq(&self, other: &Self) -> bool {
+        let Self { colors, positions } = self;
+        *colors == other.colors
+            && positions.map(canonical_float_bits) == other.positions.map(canonical_float_bits)
+    }
+}
+
+impl Eq for GradientStops {}
+
+impl<const N: usize> From<[LinearColorStop; N]> for GradientStops {
+    fn from(stops: [LinearColorStop; N]) -> Self {
+        const {
+            assert!(
+                N >= 1 && N <= MAX_GRADIENT_STOPS,
+                "a gradient has between 1 and MAX_GRADIENT_STOPS stops"
+            )
+        };
+        Self::new(stops[0], &stops[1..])
+    }
+}
+
+impl TryFrom<&[LinearColorStop]> for GradientStops {
+    type Error = GradientStopCountError;
+
+    fn try_from(stops: &[LinearColorStop]) -> Result<Self, Self::Error> {
+        match stops {
+            [first, rest @ ..] if rest.len() < MAX_GRADIENT_STOPS => Ok(Self::new(*first, rest)),
+            _ => Err(GradientStopCountError(stops.len())),
+        }
+    }
+}
+
+/// The number of stops that couldn't be converted to [`GradientStops`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GradientStopCountError(pub usize);
+
+impl Display for GradientStopCountError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "a gradient has between 1 and {MAX_GRADIENT_STOPS} stops, not {}",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for GradientStopCountError {}
+
+/// A color stop in a gradient.
 ///
 /// <https://developer.mozilla.org/en-US/docs/Web/CSS/gradient/linear-gradient#linear-color-stop>
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, JsonSchema)]
@@ -963,10 +1151,7 @@ impl Background {
     pub fn opacity(&self, factor: f32) -> Self {
         let mut background = *self;
         background.solid = background.solid.opacity(factor);
-        background.colors = [
-            self.colors[0].opacity(factor),
-            self.colors[1].opacity(factor),
-        ];
+        background.stops = background.stops.opacity(factor);
         background
     }
 
@@ -974,7 +1159,9 @@ impl Background {
     pub fn is_transparent(&self) -> bool {
         match self.tag {
             BackgroundTag::Solid => self.solid.is_transparent(),
-            BackgroundTag::LinearGradient => self.colors.iter().all(|c| c.color.is_transparent()),
+            BackgroundTag::LinearGradient
+            | BackgroundTag::CircularGradient
+            | BackgroundTag::EllipticalGradient => self.stops.is_transparent(),
             BackgroundTag::PatternSlash => self.solid.is_transparent(),
             BackgroundTag::Checkerboard => self.solid.is_transparent(),
         }
@@ -1006,6 +1193,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::point;
 
     #[test]
     fn test_deserialize_three_value_hex_to_rgba() {
@@ -1095,13 +1283,50 @@ mod tests {
         let to = linear_color_stop(rgba(0x00ff99ff), 1.0);
         let background = linear_gradient(90.0, from, to);
         assert_eq!(background.tag, BackgroundTag::LinearGradient);
-        assert_eq!(background.colors[0], from);
-        assert_eq!(background.colors[1], to);
+        assert_eq!(background.stops, GradientStops::from([from, to]));
 
-        assert_eq!(background.opacity(0.5).colors[0], from.opacity(0.5));
-        assert_eq!(background.opacity(0.5).colors[1], to.opacity(0.5));
+        assert_eq!(
+            background.opacity(0.5).stops,
+            GradientStops::from([from.opacity(0.5), to.opacity(0.5)])
+        );
         assert!(!background.is_transparent());
         assert!(background.opacity(0.0).is_transparent());
+    }
+
+    #[test]
+    fn gradient_stops_are_ordered_and_padded_with_the_last() {
+        let stop = |color, position| linear_color_stop(rgba(color), position);
+        let given = [
+            stop(0xff0000ff, 0.25),
+            stop(0x00ff0080, 0.75),
+            stop(0x0000ffff, 0.5),
+        ];
+        let stops = GradientStops::from(given);
+        let mut colors = [0x0000ffff; MAX_GRADIENT_STOPS];
+        colors[..2].copy_from_slice(&[0xff0000ff, 0x00ff0080]);
+        let mut positions = [0.75; MAX_GRADIENT_STOPS];
+        positions[0] = 0.25;
+        assert_eq!(stops.colors, colors);
+        assert_eq!(stops.positions, positions);
+        assert_eq!(GradientStops::try_from(given.as_slice()), Ok(stops));
+
+        for count in [0, MAX_GRADIENT_STOPS + 1] {
+            assert_eq!(
+                GradientStops::try_from(vec![given[0]; count].as_slice()),
+                Err(GradientStopCountError(count))
+            );
+        }
+        assert!(GradientStops::try_from([given[0]; MAX_GRADIENT_STOPS].as_slice()).is_ok());
+    }
+
+    #[test]
+    fn radial_gradient_is_transparent_only_when_every_stop_is() {
+        let stop = |alpha, position| linear_color_stop(red().opacity(alpha), position);
+        let background = |stops: [LinearColorStop; 3]| {
+            radial_gradient(point(0.5, 0.5), GradientRadius::Circle(0.5), stops)
+        };
+        assert!(!background([stop(0., 0.), stop(1., 0.5), stop(0., 1.)]).is_transparent());
+        assert!(background([stop(0., 0.), stop(0., 0.5), stop(0., 1.)]).is_transparent());
     }
 
     #[test]
