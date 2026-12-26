@@ -31,6 +31,7 @@ pub struct LineWrapper {
     text_system: Arc<TextSystem>,
     pub(crate) font_id: FontId,
     pub(crate) font_size: Pixels,
+    letter_spacing: Pixels,
     char_widths: CharWidthCache,
     text_buffer: String,
 }
@@ -107,9 +108,23 @@ impl LineWrapper {
             text_system,
             font_id,
             font_size,
+            letter_spacing: Pixels::ZERO,
             char_widths,
             text_buffer: String::new(),
         }
+    }
+
+    /// Sets the space to add between graphemes. See [`TextStyle::letter_spacing`].
+    ///
+    /// [`TextStyle::letter_spacing`]: crate::TextStyle::letter_spacing
+    pub fn set_letter_spacing(&mut self, letter_spacing: Pixels) {
+        self.letter_spacing = letter_spacing;
+    }
+
+    /// The width that rows measured with [`Self::width_for_grapheme`] may use to fit in
+    /// `width`. Those rows count the space after their last grapheme, which isn't laid out.
+    fn measured_budget(&self, width: Pixels) -> Pixels {
+        width + self.letter_spacing
     }
 
     pub(super) fn into_poolable_widths(self) -> Option<CharWidthCache> {
@@ -134,7 +149,9 @@ impl LineWrapper {
             text_system,
             font_id,
             font_size,
+            letter_spacing,
         } = self;
+        let letter_spacing = *letter_spacing;
         text.clear();
         for fragment in fragments {
             match fragment {
@@ -157,6 +174,8 @@ impl LineWrapper {
         };
         let mut grapheme_start = (0, Pixels::ZERO);
         let mut measured_item = false;
+        // Counted in `width`, but not laid out if the row ends here.
+        let mut trailing_spacing = Pixels::ZERO;
         let mut candidates = fragments
             .iter()
             .flat_map(move |fragment| fragment.wrap_boundary_candidates());
@@ -164,7 +183,9 @@ impl LineWrapper {
             loop {
                 if measured_item {
                     let previous_wrap_ix = wrapping.start.0;
-                    if let Some((ix, x)) = wrapping.next_break(grapheme_start, width, wrap_width) {
+                    let row_end = width - trailing_spacing;
+                    if let Some((ix, x)) = wrapping.next_break(grapheme_start, row_end, wrap_width)
+                    {
                         // Keep base indentation from the first row with non-space content.
                         // Earlier all-space rows must not pick up extra indentation.
                         if base_indent.is_none() {
@@ -178,7 +199,7 @@ impl LineWrapper {
                             IndentAdjustment::ExtraColumns(extra) => {
                                 if let Some(base_indent) = base_indent {
                                     let candidate = base_indent.saturating_add(extra);
-                                    let space_width = width_for_char(' ');
+                                    let space_width = width_for_char(' ') + letter_spacing;
                                     // Reserve room for the carried suffix, or at least
                                     // two columns for a full-width character.
                                     let headroom = (width - x).max(space_width * 2.0);
@@ -192,7 +213,8 @@ impl LineWrapper {
                                 }
                             }
                         };
-                        let indent_width = width_for_char(' ') * next_indent as f32;
+                        let indent_width =
+                            (width_for_char(' ') + letter_spacing) * next_indent as f32;
                         // Keep measured positions local to a row: a long
                         // fractional-width line need not accumulate offsets.
                         width = (width - x) + indent_width;
@@ -231,6 +253,10 @@ impl LineWrapper {
                             first_non_whitespace_ix = Some(ix);
                         }
 
+                        if is_grapheme_boundary {
+                            width += letter_spacing;
+                            trailing_spacing = letter_spacing;
+                        }
                         width_for_char(c)
                     }
                     WrapBoundaryCandidate::Element {
@@ -241,6 +267,7 @@ impl LineWrapper {
                             first_non_whitespace_ix = Some(ix);
                         }
 
+                        trailing_spacing = Pixels::ZERO;
                         element_width
                     }
                 };
@@ -260,11 +287,9 @@ impl LineWrapper {
         truncation_affix: &str,
         truncate_from: TruncateFrom,
     ) -> Option<Range<usize>> {
+        let truncate_width = self.measured_budget(truncate_width);
         let mut width = px(0.);
-        let suffix_width = truncation_affix
-            .chars()
-            .map(|c| self.width_for_char(c))
-            .fold(px(0.0), |a, x| a + x);
+        let suffix_width = self.width_for_text(truncation_affix);
         let mut truncate_ix = 0;
 
         match truncate_from {
@@ -296,10 +321,7 @@ impl LineWrapper {
                 }
             }
             TruncateFrom::Middle => {
-                let total_width: Pixels = line
-                    .chars()
-                    .map(|character| self.width_for_char(character))
-                    .sum();
+                let total_width = self.width_for_text(line);
                 if total_width <= truncate_width {
                     return None;
                 }
@@ -406,10 +428,8 @@ impl LineWrapper {
             }
         }
 
-        let affix_width: Pixels = truncation_affix
-            .chars()
-            .map(|c| self.width_for_char(c))
-            .sum();
+        let wrap_width = self.measured_budget(wrap_width);
+        let affix_width = self.width_for_text(truncation_affix);
 
         let mut width = px(0.);
         let mut line = 0usize;
@@ -521,9 +541,16 @@ impl LineWrapper {
     }
 
     fn width_for_grapheme(&mut self, grapheme: &str) -> Pixels {
-        grapheme
+        let advance: Pixels = grapheme
             .chars()
             .map(|character| self.width_for_char(character))
+            .sum();
+        advance + self.letter_spacing
+    }
+
+    fn width_for_text(&mut self, text: &str) -> Pixels {
+        text.graphemes(true)
+            .map(|grapheme| self.width_for_grapheme(grapheme))
             .sum()
     }
 
@@ -540,9 +567,9 @@ impl LineWrapper {
         let visible = &text[..hard_break];
         let visible = visible.strip_suffix('\r').unwrap_or(visible);
         let mut cut = visible.len();
-        if let Some(width) = width {
+        if let Some(width) = width.map(|width| self.measured_budget(width)) {
             let row_start = visible.rfind('\n').map_or(0, |ix| ix + 1);
-            let mut row_width: Pixels = affix.chars().map(|c| self.width_for_char(c)).sum();
+            let mut row_width = self.width_for_text(affix);
             for (ix, grapheme) in visible[row_start..].grapheme_indices(true) {
                 row_width += self.width_for_grapheme(grapheme);
                 if row_width > width {
@@ -2443,5 +2470,55 @@ mod tests {
                 .collect::<Vec<_>>(),
             &[Boundary::new(4, 0), Boundary::new(8, 0)]
         );
+    }
+
+    #[test]
+    fn letter_spacing_counts_only_between_graphemes() {
+        let system = Arc::new(TextSystem::new(Arc::new(NoopTextSystem::new())));
+        let mut wrapper = system.line_wrapper(font("Lilex"), px(10.));
+        // Each character advances by 6 px, so three of them with two gaps take 22 px.
+        wrapper.set_letter_spacing(px(2.));
+        let (row, narrower) = (px(22.), px(21.));
+
+        for from in [TruncateFrom::Start, TruncateFrom::End, TruncateFrom::Middle] {
+            assert_eq!(wrapper.truncation_range("abc", row, "…", from), None);
+            assert!(
+                wrapper
+                    .truncation_range("abc", narrower, "…", from)
+                    .is_some()
+            );
+        }
+
+        let mut breaks = |fragments: &[LineFragment], width| {
+            wrapper
+                .wrap_line(fragments, width, IndentAdjustment::NoIndent)
+                .map(|boundary| boundary.ix)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(breaks(&[LineFragment::text("abcdef")], row), [3]);
+        assert_eq!(breaks(&[LineFragment::text("abcdef")], narrower), [2, 4]);
+        // The gap before an inline element is laid out, but there's none after it.
+        let with_element = [LineFragment::text("ab"), LineFragment::element(px(6.), 1)];
+        assert!(breaks(&with_element, row).is_empty());
+        assert_eq!(breaks(&with_element, narrower), [2]);
+
+        let run = TextRun {
+            len: 6,
+            ..Default::default()
+        };
+        let mut truncate = |width| {
+            wrapper
+                .truncate_wrapped_line(
+                    "abcdef".into(),
+                    width,
+                    2,
+                    "…",
+                    std::slice::from_ref(&run),
+                    TruncateFrom::End,
+                )
+                .0
+        };
+        assert_eq!(truncate(row), "abcdef");
+        assert_eq!(truncate(narrower), "abc…");
     }
 }

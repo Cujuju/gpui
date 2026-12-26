@@ -735,6 +735,7 @@ impl TextMeasure {
             (SharedString::default(), Cow::Borrowed(&[][..]))
         } else if let Some(hard_line_end) = hard_line_end {
             let mut line_wrapper = cx.text_system().line_wrapper(text_style.font(), font_size);
+            line_wrapper.set_letter_spacing(text_style.letter_spacing);
             let (text, runs) = line_wrapper.truncate_at_hard_break(
                 text,
                 hard_line_end,
@@ -747,6 +748,7 @@ impl TextMeasure {
             // Taking a wrapper from the pool locks it twice and moves its
             // character width cache around, so only do it when truncating.
             let mut line_wrapper = cx.text_system().line_wrapper(text_style.font(), font_size);
+            line_wrapper.set_letter_spacing(text_style.letter_spacing);
             if let Some(max_lines) = text_style.line_clamp
                 && let Some(wrap_width) = wrap_width
             {
@@ -1927,5 +1929,33 @@ mod tests {
             make_text_unstable_id(false).id,
             make_text_unstable_id(true).id
         );
+    }
+
+    #[gpui::test]
+    fn letter_spacing_cascades_and_truncates_only_when_it_overflows(cx: &mut TestAppContext) {
+        use crate::prelude::FluentBuilder as _;
+
+        let mut cx = cx.add_empty_window();
+        let mut measure = |spacing, width: Option<Pixels>| {
+            let text = StyledText::new("abcdef");
+            let layout = text.layout().clone();
+            cx.draw(point(px(0.), px(0.)), size(px(500.), px(100.)), |_, _| {
+                div().flex().child(
+                    div()
+                        .letter_spacing(spacing)
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .when_some(width, |this, width| this.w(width))
+                        .child(div().child(text)),
+                )
+            });
+            (layout.bounds().size.width, layout.len())
+        };
+        let (natural, len) = measure(px(0.), None);
+        assert_eq!(len, 6);
+        let (spaced, len) = measure(px(2.), None);
+        assert_eq!((spaced, len), (natural + px(10.), 6));
+        assert_eq!(measure(px(2.), Some(spaced)).1, 6);
+        assert_ne!(measure(px(2.), Some(spaced - px(4.))).1, 6);
     }
 }

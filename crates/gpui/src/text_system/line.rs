@@ -1,7 +1,7 @@
 use crate::{
     App, Bounds, DevicePixels, Half, Hsla, LineLayout, Pixels, PlacedLine, Point,
-    RenderGlyphParams, Result, SharedString, StrikethroughStyle, TextAlign, UnderlineStyle, Window,
-    WrappedLineLayout, black, fill, point, px, size, underline_y_offset,
+    RenderGlyphParams, Result, ShapedGlyphs, SharedString, StrikethroughStyle, TextAlign,
+    UnderlineStyle, Window, WrappedLineLayout, black, fill, point, px, size, underline_y_offset,
 };
 use derive_more::{Deref, DerefMut};
 use smallvec::SmallVec;
@@ -298,17 +298,19 @@ impl<'a> ShapedLineCursor<'a> {
             }
             let end = self.glyph_index;
             if start < end {
+                let mut glyphs: ShapedGlyphs = run.glyphs[start..end]
+                    .iter()
+                    .map(|glyph| crate::ShapedGlyph {
+                        id: glyph.id,
+                        position: point(glyph.position.x - previous_x, glyph.position.y),
+                        index: glyph.index - previous_index,
+                        is_emoji: glyph.is_emoji,
+                    })
+                    .collect();
+                glyphs.letter_spacing = run.glyphs.letter_spacing;
                 runs.push(crate::ShapedRun {
                     font_id: run.font_id,
-                    glyphs: run.glyphs[start..end]
-                        .iter()
-                        .map(|glyph| crate::ShapedGlyph {
-                            id: glyph.id,
-                            position: point(glyph.position.x - previous_x, glyph.position.y),
-                            index: glyph.index - previous_index,
-                            is_emoji: glyph.is_emoji,
-                        })
-                        .collect(),
+                    glyphs,
                 });
             }
             if let Some(glyph) = run.glyphs.get(self.glyph_index) {
@@ -786,8 +788,8 @@ mod tests {
     use super::*;
     use crate::{
         AppContext as _, Context, FontId, GlyphId, IntoElement, Render, ScaledPixels, Scene,
-        ShapedGlyph, ShapedGlyphs, ShapedRun, Styled, TestAppContext, TextRun, Underline,
-        WrapBoundary, canvas, font, hsla,
+        ShapedGlyph, ShapedRun, Styled, TestAppContext, TextRun, Underline, WrapBoundary, canvas,
+        font, hsla,
     };
     use proptest::prelude::{Strategy, any, prop};
     use std::rc::Rc;
