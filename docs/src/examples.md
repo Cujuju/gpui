@@ -32,6 +32,7 @@ cargo run --example uniform_list
 - `text`: apply styles to text.
 - `text_layout`: compare text alignment, weights, and decorations.
 - `text_wrapper`: see where text wraps as its container changes width.
+- `rotated_text`: paint a chart's vertical axis title and slanted labels.
 - `uniform_list`: render the visible rows of a long list.
 - `data_table`: combine virtualized rows with columns and a custom scrollbar.
 - `list_example`: keep a list aligned to the bottom as its contents change.

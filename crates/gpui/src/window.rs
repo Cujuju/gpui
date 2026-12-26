@@ -1168,6 +1168,8 @@ pub(crate) struct PreparedGlyphRun {
     subpixel_rendering: bool,
     color: Hsla,
     dilation: u8,
+    /// `None` for ordinary text, which skips transforming the bounds of every glyph.
+    transformation: Option<TransformationMatrix>,
 }
 
 /// The radius of a shadow's corner whose edges are `spread` outside the element's, as in
@@ -1217,13 +1219,14 @@ impl WindowGlyphCache {
         self.entries.clear();
     }
 
-    /// Resolve visible ink at the snapped baseline. Before the tile exists, allow
-    /// one extra pixel on each fractional axis for subpixel rasterization.
+    /// Resolve ink at the snapped baseline that is visible once transformed. Before the tile
+    /// exists, allow one extra pixel on each fractional axis for subpixel rasterization.
     #[inline]
     fn resolve_glyph(
         &mut self,
         params: RenderGlyphParams,
         origin: Point<ScaledPixels>,
+        transformation: Option<TransformationMatrix>,
         mask: Bounds<ScaledPixels>,
         text_system: &WindowTextSystem,
         sprite_atlas: &dyn PlatformAtlas,
@@ -1242,9 +1245,14 @@ impl WindowGlyphCache {
         };
         let raster_bounds = entry.raster_bounds;
         let origin = origin + raster_bounds.origin.map(Into::into);
+        let is_visible = |bounds: Bounds<ScaledPixels>| {
+            transformation
+                .map_or(bounds, |matrix| matrix.transform_bounds(bounds))
+                .intersects(&mask)
+        };
         if let Some(tile) = entry.tile {
             let bounds = Bounds::new(origin, tile.bounds.size.map(Into::into));
-            return Ok(bounds.intersects(&mask).then_some((bounds, tile)));
+            return Ok(is_visible(bounds).then_some((bounds, tile)));
         }
 
         if raster_bounds.is_zero() {
@@ -1253,7 +1261,7 @@ impl WindowGlyphCache {
         let mut size = raster_bounds.size.map(ScaledPixels::from);
         size.width += ScaledPixels(f32::from(params.subpixel_variant.x != 0));
         size.height += ScaledPixels(f32::from(params.subpixel_variant.y != 0));
-        if !Bounds::new(origin, size).intersects(&mask) {
+        if !is_visible(Bounds::new(origin, size)) {
             return Ok(None);
         }
         let tile = sprite_atlas
@@ -5493,10 +5501,59 @@ impl Window {
         font_size: Pixels,
         color: Hsla,
     ) -> Result<()> {
+        self.paint_glyph_transformed(
+            origin,
+            font_id,
+            glyph_id,
+            font_size,
+            color,
+            TransformationMatrix::unit(),
+        )
+    }
+
+    /// Like [`Self::paint_glyph`], with a `transformation` applied to the glyph after it is
+    /// placed at `origin`.
+    ///
+    /// The matrix maps window coordinates in [`ScaledPixels`], so scale any translation by
+    /// [`Self::scale_factor`]. It rotates and scales around the window's origin. To rotate around
+    /// another point, move that point to the origin, rotate, and move it back:
+    ///
+    /// ```
+    /// # use gpui::{Pixels, Point, Radians, TransformationMatrix, Window};
+    /// # fn rotate_around(pivot: Point<Pixels>, angle: Radians, window: &Window) -> TransformationMatrix {
+    /// let pivot = window.pixel_snap_point(pivot);
+    /// let scale_factor = window.scale_factor();
+    /// TransformationMatrix::unit()
+    ///     .translate(pivot.scale(scale_factor))
+    ///     .rotate(angle)
+    ///     .translate(pivot.scale(-scale_factor))
+    /// # }
+    /// ```
+    ///
+    /// Snapping the pivot to a device pixel keeps text sharp when rotated by a quarter turn.
+    /// To rotate a line of text, paint each glyph at its unrotated origin with the same matrix.
+    ///
+    /// A glyph that is rotated or scaled uses grayscale antialiasing, because subpixel
+    /// antialiasing assumes that the glyph keeps its orientation and size. The glyph is
+    /// rasterized at `font_size` before it is transformed, so prefer a larger `font_size` to
+    /// scaling up.
+    ///
+    /// This method should only be called as part of the paint phase of element drawing.
+    pub fn paint_glyph_transformed(
+        &mut self,
+        origin: Point<Pixels>,
+        font_id: FontId,
+        glyph_id: GlyphId,
+        font_size: Pixels,
+        color: Hsla,
+        transformation: TransformationMatrix,
+    ) -> Result<()> {
         self.invalidator.debug_assert_paint();
 
         let mut state = self.glyph_paint_state();
-        let run = self.prepare_glyph_run(&mut state, font_id, font_size, color);
+        let mut run = self.prepare_glyph_run(&mut state, font_id, font_size, color);
+        run.subpixel_rendering &= transformation.is_translation();
+        run.transformation = Some(transformation);
         self.paint_glyph_with_state(&run, origin, glyph_id)
     }
 
@@ -5542,6 +5599,7 @@ impl Window {
             subpixel_rendering: state.subpixel_rendering,
             color: state.color,
             dilation: state.dilation,
+            transformation: None,
         }
     }
 
@@ -5580,6 +5638,7 @@ impl Window {
         if let Some((bounds, tile)) = self.glyph_cache.resolve_glyph(
             params,
             integer_origin,
+            state.transformation,
             state.content_mask.bounds,
             &self.text_system,
             self.sprite_atlas.as_ref(),
@@ -5592,7 +5651,7 @@ impl Window {
                     content_mask: state.content_mask,
                     color: state.color,
                     tile,
-                    transformation: TransformationMatrix::unit(),
+                    transformation: state.transformation.unwrap_or_default(),
                 });
             } else {
                 self.rendered_frame.insert_primitive(MonochromeSprite {
@@ -5602,7 +5661,7 @@ impl Window {
                     content_mask: state.content_mask,
                     color: state.color,
                     tile,
-                    transformation: TransformationMatrix::unit(),
+                    transformation: state.transformation.unwrap_or_default(),
                 });
             }
         }
@@ -5655,6 +5714,7 @@ impl Window {
         if let Some((bounds, tile)) = self.glyph_cache.resolve_glyph(
             params,
             integer_origin,
+            None,
             state.content_mask.bounds,
             &self.text_system,
             self.sprite_atlas.as_ref(),
@@ -8904,14 +8964,14 @@ mod tests {
     use crate::{
         AnyWindowHandle, AppContext as _, BackGestureEvent, BackGesturePhase, Bounds, ContentMask,
         Context, Corners, CursorStyle, DispatchPhase, DragMoveEvent, Empty, Entity,
-        ExternalDragPayload, ExternalPaths, FileDragPaths, FileDropEvent, FocusHandle,
-        InputEvent as _, InteractiveElement as _, IntoElement, KeyDownEvent, Keystroke,
+        ExternalDragPayload, ExternalPaths, FileDragPaths, FileDropEvent, FocusHandle, FontId,
+        GlyphId, InputEvent as _, InteractiveElement as _, IntoElement, KeyDownEvent, Keystroke,
         LongPressEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement,
         Pixels, PlatformInput, Point, Render, RequestFrameOptions, ScaledPixels,
-        StatefulInteractiveElement as _, Styled, TestAppContext, ThermalState, TouchDragEvent,
-        TouchEvent, TouchId, TouchPhase, Underline, UnderlineStyle, Window, WindowAppearance,
-        WindowBounds, WindowOptions, canvas, div, hsla, point, prelude::FluentBuilder as _, px,
-        size,
+        StatefulInteractiveElement as _, Styled, TestAppContext, TextRenderingMode, ThermalState,
+        TouchDragEvent, TouchEvent, TouchId, TouchPhase, TransformationMatrix, Underline,
+        UnderlineStyle, Window, WindowAppearance, WindowBounds, WindowOptions, canvas, div, hsla,
+        point, prelude::FluentBuilder as _, px, size, turns,
     };
 
     #[gpui::test]
@@ -10012,7 +10072,7 @@ mod tests {
         let mask = Bounds::new(Point::default(), size(ScaledPixels(20.), ScaledPixels(20.)));
         let resolve = |cache: &mut super::WindowGlyphCache, params, origin| {
             cache
-                .resolve_glyph(params, origin, mask, &text_system, &atlas)
+                .resolve_glyph(params, origin, None, mask, &text_system, &atlas)
                 .unwrap()
         };
         let outside = point(ScaledPixels(20.), ScaledPixels(0.));
@@ -10057,6 +10117,158 @@ mod tests {
             resolve(&mut cache, params, origin);
         }
         assert!(cache.entries.len() <= super::MAX_GLYPH_CACHE_ENTRIES);
+    }
+
+    /// Paints into a window at scale factor 2, where every glyph's ink is 8 by 10 device pixels
+    /// and starts 1 to the right of its origin and 2 below it.
+    fn paint_test_glyphs(cx: &TestAppContext, paint: impl FnOnce(&mut Window) + 'static) {
+        let text_system = crate::text_system::font_resolution_tests::CountingTextSystem::new(1);
+        let mut cx = cx
+            .new_app_builder()
+            .with_text_system(std::sync::Arc::new(text_system))
+            .build();
+        let mut window = cx.add_empty_window();
+        window.update(|window, _| assert_eq!(window.scale_factor(), 2.));
+        window.draw(Point::default(), size(px(200.), px(200.)), |_, _| {
+            canvas(|_, _, _| {}, |_, _, window, _| paint(window))
+        });
+        cx.quit();
+        cx.run_until_parked();
+    }
+
+    fn paint_test_glyph(
+        window: &mut Window,
+        origin: Point<Pixels>,
+        transformation: TransformationMatrix,
+    ) {
+        window
+            .paint_glyph_transformed(
+                origin,
+                FontId(1),
+                GlyphId(1),
+                px(16.),
+                hsla(0., 0., 0., 1.),
+                transformation,
+            )
+            .unwrap();
+    }
+
+    fn quarter_turn_around(pivot: Point<ScaledPixels>) -> TransformationMatrix {
+        TransformationMatrix::unit()
+            .translate(pivot)
+            .rotate(turns(0.25))
+            .translate(pivot.map(|c| -c))
+    }
+
+    #[gpui::test]
+    fn transformed_glyph_lands_where_the_matrix_puts_it(cx: &mut TestAppContext) {
+        paint_test_glyphs(cx, |window| {
+            let origin = point(px(30.), px(20.));
+            let transformation = quarter_turn_around(origin.scale(2.));
+            paint_test_glyph(window, origin, transformation);
+
+            let sprites = &window.flatten_painted_scene().monochrome_sprites;
+            assert_eq!(sprites.len(), 1);
+            assert_eq!(sprites[0].transformation, transformation);
+            // The origin is at device pixel (60, 40). A clockwise quarter turn around it takes
+            // ink that is right of and below the origin to below and left of it.
+            let painted = crate::Primitive::from(sprites[0])
+                .clipped_bounds()
+                .map(|c| c.0.round());
+            assert_eq!(painted, Bounds::new(point(48., 41.), size(10., 8.)));
+        });
+    }
+
+    #[gpui::test]
+    fn transformed_glyph_is_culled_where_it_is_drawn(cx: &mut TestAppContext) {
+        paint_test_glyphs(cx, |window| {
+            let pivot = point(ScaledPixels(100.), ScaledPixels(100.));
+            // A quarter turn takes the first origin, right of the pivot, to the second, below it.
+            let right_of_pivot = point(px(90.), px(50.));
+            let below_pivot = point(px(50.), px(90.));
+            let mask_below_pivot = ContentMask {
+                bounds: Bounds::new(point(px(40.), px(85.)), size(px(20.), px(20.))),
+            };
+            window.with_content_mask(Some(mask_below_pivot), |window| {
+                let count = |window: &mut Window, origin, transformation| {
+                    window.clear_painted_scene();
+                    paint_test_glyph(window, origin, transformation);
+                    window.flatten_painted_scene().monochrome_sprites.len()
+                };
+                let unit = TransformationMatrix::unit();
+                let turned = quarter_turn_around(pivot);
+                // The first pass rasterizes the glyph, and the second one finds it cached.
+                for _ in 0..2 {
+                    assert_eq!(count(window, right_of_pivot, unit), 0);
+                    assert_eq!(count(window, right_of_pivot, turned), 1);
+                    assert_eq!(count(window, below_pivot, unit), 1);
+                    assert_eq!(count(window, below_pivot, turned), 0);
+                }
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn unit_transformation_paints_the_same_as_paint_glyph(cx: &mut TestAppContext) {
+        paint_test_glyphs(cx, |window| {
+            let origin = point(px(30.2), px(20.7));
+            for subpixel in [false, true] {
+                window.can_use_subpixel_rendering = subpixel;
+                window.text_rendering_mode.set(TextRenderingMode::Subpixel);
+
+                window.clear_painted_scene();
+                let color = hsla(0., 0., 0., 1.);
+                window
+                    .paint_glyph(origin, FontId(1), GlyphId(1), px(16.), color)
+                    .unwrap();
+                let scene = window.flatten_painted_scene();
+                let expected = format!(
+                    "{:?} {:?}",
+                    scene.monochrome_sprites, scene.subpixel_sprites
+                );
+                assert_eq!(scene.subpixel_sprites.len(), usize::from(subpixel));
+                assert_eq!(scene.len(), 1);
+
+                window.clear_painted_scene();
+                paint_test_glyph(window, origin, TransformationMatrix::unit());
+                let scene = window.flatten_painted_scene();
+                assert_eq!(
+                    format!(
+                        "{:?} {:?}",
+                        scene.monochrome_sprites, scene.subpixel_sprites
+                    ),
+                    expected
+                );
+            }
+        });
+    }
+
+    #[gpui::test]
+    fn only_translated_glyphs_keep_subpixel_antialiasing(cx: &mut TestAppContext) {
+        paint_test_glyphs(cx, |window| {
+            window.can_use_subpixel_rendering = true;
+            window.text_rendering_mode.set(TextRenderingMode::Subpixel);
+            let unit = TransformationMatrix::unit();
+            let origin = point(px(30.), px(20.));
+            for (transformation, keeps_subpixel) in [
+                (unit, true),
+                (
+                    unit.translate(point(ScaledPixels(5.), ScaledPixels(3.))),
+                    true,
+                ),
+                (quarter_turn_around(origin.scale(2.)), false),
+                (unit.scale(size(2., 2.)), false),
+            ] {
+                window.clear_painted_scene();
+                paint_test_glyph(window, origin, transformation);
+                let scene = window.flatten_painted_scene();
+                assert_eq!(
+                    (scene.subpixel_sprites.len(), scene.monochrome_sprites.len()),
+                    if keeps_subpixel { (1, 0) } else { (0, 1) },
+                    "{transformation:?}"
+                );
+            }
+        });
     }
 
     struct EmptyView;

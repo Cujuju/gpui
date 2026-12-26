@@ -103,6 +103,11 @@ impl TransformationMatrix {
         }
     }
 
+    /// Whether this only moves what it is applied to, without rotating or scaling it.
+    pub(crate) fn is_translation(&self) -> bool {
+        self.rotation_scale == Self::unit().rotation_scale
+    }
+
     /// The smallest bounds that contain `bounds` once it is transformed.
     pub(crate) fn transform_bounds(&self, bounds: Bounds<ScaledPixels>) -> Bounds<ScaledPixels> {
         if *self == Self::unit() {

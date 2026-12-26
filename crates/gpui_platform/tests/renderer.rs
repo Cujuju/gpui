@@ -312,6 +312,49 @@ fn monochrome_sprites_sample_only_inside_their_tile() -> Result<()> {
     Ok(())
 }
 
+/// A monochrome sprite, such as a glyph, is drawn and clipped where its transformation puts it.
+#[test]
+fn monochrome_sprites_follow_their_transformation() -> Result<()> {
+    let mut renderer = headless_renderer()?;
+    let atlas = renderer.sprite_atlas();
+    let left_half = [255, 255, 0, 0].repeat(4);
+    let tile = insert_svg(&*atlas, "left-half", device_size(4, 4), &left_half)?;
+
+    let bounds = |x, y, width, height| Bounds {
+        origin: Point::new(ScaledPixels(x), ScaledPixels(y)),
+        size: Size::new(ScaledPixels(width), ScaledPixels(height)),
+    };
+    let pivot = Point::new(ScaledPixels(16.), ScaledPixels(16.));
+    let mut scene = Scene::default();
+    scene.insert_primitive(solid_quad(0., 0., 32., 32., gpui::black()));
+    scene.insert_primitive(MonochromeSprite {
+        order: 1,
+        animation: Default::default(),
+        tile,
+        bounds: bounds(20., 14., 4., 4.),
+        content_mask: ContentMask {
+            bounds: bounds(0., 0., 17., 32.),
+        },
+        color: gpui::red(),
+        transformation: TransformationMatrix::unit()
+            .translate(pivot)
+            .rotate(gpui::turns(0.25))
+            .translate(pivot.map(|c| -c)),
+    });
+    scene.finish();
+
+    // Turned clockwise around the pivot, the sprite moves from its right to below it, its left
+    // half becomes its top half, and the content mask cuts off its last column.
+    let image = renderer.render_scene_to_image(&scene, device_size(32, 32))?;
+    for y in 0..32 {
+        for x in 0..32 {
+            let covered = (14..17).contains(&x) && (20..22).contains(&y);
+            assert_pixel(&image, x, y, if covered { RED } else { BLACK });
+        }
+    }
+    Ok(())
+}
+
 /// Image bytes are BGRA rows from the top, and the drawn image keeps that orientation and
 /// channel order.
 #[test]
