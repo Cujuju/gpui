@@ -1117,8 +1117,8 @@ pub(crate) fn sprites() -> SceneSpec {
          column's size; a multi-colored SVG drawn as a monochrome mask, which tints all of it \
          the accent color; 8×8 color bars magnified (bars must keep their order: white, yellow, \
          cyan, green, magenta, red, blue, black; the bottom row is half transparent); a 256 px \
-         zone plate of concentric rings minified, where new rings that don't follow the \
-         source's are aliasing; and a 64 px field of hues, light at the top and dark at the \
+         zone plate of concentric rings minified, whose finest rings must blur to gray rather \
+         than form new rings that don't follow the source's; and a 64 px field of hues, light at the top and dark at the \
          bottom, with corner radii 0, 8 and full, and in grayscale. Images must not \
          bleed colors from the atlas at their edges. SVG text below the grid shows Plex \
          regular, semibold, italic and monospaced Lilex. Below that, only the digits are \

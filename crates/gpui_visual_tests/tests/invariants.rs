@@ -1,14 +1,18 @@
 //! Properties of the scene catalog's rendering that hold on every platform without a reference
 //! image: rendering is repeatable, translating a scene translates its pixels, cached views paint
-//! like uncached ones, and filling the sprite atlas doesn't change what is drawn after it.
+//! like uncached ones, filling the sprite atlas doesn't change what is drawn after it, and
+//! images drawn much smaller than they are show the average of their pixels.
 //!
 //! On a mismatch, the two images and a difference image are written to the test's temporary
 //! directory, which the failure message names.
 
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use anyhow::Result;
-use gpui::{point, px};
+use gpui::{
+    AppContext as _, Context, ImageFrame, ImageSource, IntoElement, Render, RenderImage,
+    Styled as _, Window, img, point, px, size,
+};
 use gpui_visual_tests::{
     Backdrop, RenderOptions, ScaleFactor, SceneRenderer, SceneSpec, Variant, ViewCaching,
     atlas_filler, catalog,
@@ -140,6 +144,53 @@ fn filling_the_atlas_does_not_change_later_frames() -> Result<()> {
         mismatches.extend(compare(name, "after_filling_atlas", before, after, 0));
     }
     report(mismatches)
+}
+
+/// A black and white checkerboard with cells of one pixel, drawn at half its size or smaller,
+/// is an even gray. Skipping pixels instead of averaging them shows stripes or solid cells.
+#[test]
+fn shrunken_checkerboards_are_gray() -> Result<()> {
+    const SIDE: u32 = 256;
+    let cells = RgbaImage::from_fn(SIDE, SIDE, |x, y| {
+        let value = if (x + y) % 2 == 0 { 255 } else { 0 };
+        image::Rgba([value, value, value, 255])
+    });
+    let frame = ImageFrame::from_bgra(SIDE, SIDE, cells.into_raw(), Duration::ZERO)?;
+    let checkerboard = Arc::new(RenderImage::from_frames([frame]));
+
+    let mut renderer = SceneRenderer::new()?;
+    for side in [5., 17., 50., 77., 100., 127.] {
+        let checkerboard = checkerboard.clone();
+        let scene = SceneSpec::new(
+            "shrunken_checkerboard",
+            "An even gray square.",
+            size(px(side), px(side)),
+            move |_, _, cx| cx.new(|_| FullSizeImage(checkerboard.clone())).into(),
+        );
+        let variant = Variant {
+            scale: ScaleFactor(1.),
+            backdrop: Backdrop::Light,
+        };
+        for rendered in renderer.render(&scene, variant)? {
+            for (x, y, pixel) in rendered.image.enumerate_pixels() {
+                assert!(
+                    pixel.0[..3]
+                        .iter()
+                        .all(|channel| channel.abs_diff(128) <= 2),
+                    "pixel ({x}, {y}) of a {side} px checkerboard is {pixel:?}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+struct FullSizeImage(Arc<RenderImage>);
+
+impl Render for FullSizeImage {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        img(ImageSource::Render(self.0.clone())).size_full()
+    }
 }
 
 fn find<'a>(scenes: &'a [SceneSpec], name: &str) -> &'a SceneSpec {

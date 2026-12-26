@@ -1,7 +1,10 @@
-use super::frame_records::FrameRecords;
+use super::{
+    frame_records::FrameRecords,
+    image_mips::{ImageTile, MipSelection, MipTileLayout},
+};
 use crate::{
     AtlasKey, AtlasTextureId, AtlasTile, DevicePixels, ImageId, ParsedSvg, PlatformAtlas,
-    RenderImage, RenderImageParams, Size, Window,
+    RenderImage, RenderImageParams, ScaledPixels, Size, Window,
 };
 use anyhow::Result;
 use gpui_util::{ResultExt, collections::FxHashMap};
@@ -13,6 +16,7 @@ pub(super) const MAX_INACTIVE_IMAGE_ATLAS_BYTES: usize = 64 * 1024 * 1024;
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum ImageTileKey {
     Frame(RenderImageParams),
+    Mips(MipTileKey),
     Svg(SvgRasterKey),
 }
 
@@ -21,6 +25,7 @@ impl ImageTileKey {
     pub(super) fn frame_id(self) -> (ImageId, usize) {
         match self {
             Self::Frame(params) => (params.image_id, params.frame_index),
+            Self::Mips(key) => (key.frame.image_id, key.frame.frame_index),
             Self::Svg(key) => (key.image_id, 0),
         }
     }
@@ -28,9 +33,17 @@ impl ImageTileKey {
     fn image_id(self) -> ImageId {
         match self {
             Self::Frame(params) => params.image_id,
+            Self::Mips(key) => key.frame.image_id,
             Self::Svg(key) => key.image_id,
         }
     }
+}
+
+/// An image frame reduced to a mip level and the next smaller one.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct MipTileKey {
+    frame: RenderImageParams,
+    level: u32,
 }
 
 /// An SVG image rasterized at the size it is painted at.
@@ -112,12 +125,12 @@ impl WindowImageAtlasCache {
         });
     }
 
-    fn svg_tile(
+    /// Looks up a tile made for one painted size, which is stored under an image ID of its own.
+    fn sized_tile(
         &mut self,
-        key: SvgRasterKey,
+        key: ImageTileKey,
         sprite_atlas: &dyn PlatformAtlas,
     ) -> Option<(ImageTileKey, RenderImageParams, AtlasTile)> {
-        let key = ImageTileKey::Svg(key);
         let params = self.resident_tiles.get(&key)?.params;
         let tile = sprite_atlas
             .get_or_insert_with(AtlasKey::from(params), &mut || Ok(None))
@@ -151,19 +164,21 @@ impl WindowImageAtlasCache {
                 sprite_atlas.remove(&AtlasKey::from(params));
             }
         }
-        if data.svg.is_some() {
-            self.resident_tiles.retain(|key, tile| {
-                if !matches!(key, ImageTileKey::Svg(key) if key.image_id == data.id) {
-                    return true;
-                }
-                if rendered_painted.contains(key) || records.contains_painted_image(*key) {
-                    tile.drop_requested = true;
-                    return true;
-                }
-                sprite_atlas.remove(&AtlasKey::from(tile.params));
-                false
-            });
-        }
+        self.resident_tiles.retain(|key, tile| {
+            let made_for_a_size = match key {
+                ImageTileKey::Frame(_) => false,
+                ImageTileKey::Mips(_) | ImageTileKey::Svg(_) => true,
+            };
+            if !made_for_a_size || key.image_id() != data.id {
+                return true;
+            }
+            if rendered_painted.contains(key) || records.contains_painted_image(*key) {
+                tile.drop_requested = true;
+                return true;
+            }
+            sprite_atlas.remove(&AtlasKey::from(tile.params));
+            false
+        });
         self.prune_dead_live_images();
     }
 
@@ -299,11 +314,23 @@ impl Window {
         image: &Arc<RenderImage>,
         frame_index: usize,
         svg_size: Option<Size<DevicePixels>>,
-    ) -> Result<Option<AtlasTile>> {
+        painted_size: Size<ScaledPixels>,
+    ) -> Result<Option<ImageTile>> {
         let raster = svg_size.and_then(|size| self.svg_raster(image, size));
-        let (key, params, tile) = match raster {
-            Some(raster) => raster,
-            None => {
+        let mips = match raster {
+            Some(_) => None,
+            None => MipSelection::new(image.size(frame_index), painted_size),
+        };
+        let layout = mips.map(|mips| MipTileLayout::new(image.size(frame_index), mips.level));
+        let (key, params, tile) = match (raster, mips.zip(layout)) {
+            (Some(raster), _) => raster,
+            (None, Some((mips, layout))) => {
+                let Some(tile) = self.mip_tile(image, frame_index, mips.level, layout)? else {
+                    return Ok(None);
+                };
+                tile
+            }
+            (None, None) => {
                 let params = RenderImageParams {
                     image_id: image.id,
                     frame_index,
@@ -328,7 +355,45 @@ impl Window {
         self.rendered_frame.records.push_painted_image(key);
         self.image_atlas_cache
             .record_tile(image, key, params, self.sprite_atlas.as_ref(), tile);
-        Ok(Some(tile))
+        Ok(Some(match mips.zip(layout) {
+            Some((mips, layout)) => layout.split(tile, mips.coarser_weight),
+            None => ImageTile {
+                finer: tile,
+                coarser: None,
+            },
+        }))
+    }
+
+    fn mip_tile(
+        &mut self,
+        image: &Arc<RenderImage>,
+        frame_index: usize,
+        level: u32,
+        layout: MipTileLayout,
+    ) -> Result<Option<(ImageTileKey, RenderImageParams, AtlasTile)>> {
+        let key = ImageTileKey::Mips(MipTileKey {
+            frame: RenderImageParams {
+                image_id: image.id,
+                frame_index,
+            },
+            level,
+        });
+        let sprite_atlas = self.sprite_atlas.as_ref();
+        if let Some(tile) = self.image_atlas_cache.sized_tile(key, sprite_atlas) {
+            return Ok(Some(tile));
+        }
+        let params = RenderImageParams {
+            image_id: ImageId::next(),
+            frame_index: 0,
+        };
+        let tile = sprite_atlas.get_or_insert_with(params.into(), &mut || {
+            let bytes = image
+                .as_bytes(frame_index)
+                .expect("It's the caller's job to pass a valid frame index");
+            let (size, bytes) = layout.build(image.size(frame_index), bytes);
+            Ok(Some((size, Cow::Owned(bytes))))
+        })?;
+        Ok(tile.map(|tile| (key, params, tile)))
     }
 
     fn svg_raster(
@@ -338,15 +403,16 @@ impl Window {
     ) -> Option<(ImageTileKey, RenderImageParams, AtlasTile)> {
         let sprite_atlas = self.sprite_atlas.as_ref();
         let cache = &mut self.image_atlas_cache;
-        let key = SvgRasterKey {
+        let size = ParsedSvg::paint_raster_size(size, sprite_atlas.max_texture_dimension());
+        let key = ImageTileKey::Svg(SvgRasterKey {
             image_id: image.id,
-            size: ParsedSvg::paint_raster_size(size, sprite_atlas.max_texture_dimension()),
-        };
-        if let Some(raster) = cache.svg_tile(key, sprite_atlas) {
+            size,
+        });
+        if let Some(raster) = cache.sized_tile(key, sprite_atlas) {
             return Some(raster);
         }
         let svg = image.svg.as_ref()?;
-        let (size, bytes) = svg.rasterize_for_paint(key.size).log_err()?;
+        let (size, bytes) = svg.rasterize_for_paint(size).log_err()?;
         let params = RenderImageParams {
             image_id: ImageId::next(),
             frame_index: 0,
@@ -357,7 +423,7 @@ impl Window {
             })
             .log_err()
             .flatten()?;
-        Some((ImageTileKey::Svg(key), params, tile))
+        Some((key, params, tile))
     }
 
     /// Removes an image from the sprite atlas.
@@ -397,15 +463,23 @@ impl Window {
         contains(RenderImageParams {
             image_id,
             frame_index,
-        }) || frame_index == 0
-            && self
-                .image_atlas_cache
-                .resident_tiles
-                .iter()
-                .any(|(key, tile)| {
-                    matches!(key, ImageTileKey::Svg(key) if key.image_id == image_id)
-                        && contains(tile.params)
-                })
+        }) || self
+            .image_atlas_cache
+            .resident_tiles
+            .iter()
+            .any(|(key, tile)| {
+                let frame = match key {
+                    ImageTileKey::Frame(params) => *params,
+                    ImageTileKey::Mips(key) => key.frame,
+                    ImageTileKey::Svg(key) => RenderImageParams {
+                        image_id: key.image_id,
+                        frame_index: 0,
+                    },
+                };
+                frame.image_id == image_id
+                    && frame.frame_index == frame_index
+                    && contains(tile.params)
+            })
     }
 
     /// Returns whether every frame of an image is present in the sprite atlas.
@@ -461,6 +535,57 @@ mod tests {
         cx.update(|window, cx| {
             window.draw(cx).clear(cx);
             assert!(window.rendered_frame.scene.polychrome_sprites.is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn small_images_upload_only_the_mip_levels_they_need(cx: &mut TestAppContext) {
+        struct SizedImage(Arc<RenderImage>, Pixels);
+
+        impl Render for SizedImage {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                crate::img(crate::ImageSource::Render(self.0.clone())).size(self.1)
+            }
+        }
+
+        let image = make_test_render_image(1, 64, 64);
+        let atlas = Rc::new(ImageUploadAtlas::default());
+        let mut window = cx.add_empty_window();
+        let mut draw = |scale: f32| {
+            window.simulate_scale_factor_change(1.);
+            let image = image.clone();
+            window.update(|window, cx| {
+                window.sprite_atlas = atlas.clone();
+                window.replace_root(cx, |_, _| SizedImage(image, px(64. * scale)));
+                window.draw(cx).clear(cx);
+                let sprite = window.rendered_frame.scene.polychrome_sprites[0];
+                (sprite.tile.bounds.size.width.0, sprite.coarser_weight)
+            })
+        };
+        assert_eq!(draw(0.75), (64, 0.));
+        assert_eq!(draw(0.25), (16, 0.));
+        let (finer, weight) = draw(0.1875);
+        assert_eq!(finer, 16);
+        assert!(weight > 0.4 && weight < 0.42, "{weight}");
+        assert_eq!(draw(0.125), (8, 0.));
+        let uploads = atlas
+            .uploads
+            .borrow()
+            .iter()
+            .map(|upload| upload.0)
+            .collect::<Vec<_>>();
+        let pixels = |width, height| size(DevicePixels(width), DevicePixels(height));
+        // Levels 2 and 3 are shared by the second and third size.
+        assert_eq!(uploads, [pixels(64, 64), pixels(16, 24), pixels(8, 12)]);
+
+        window.update(|window, _| {
+            assert_eq!(window.image_atlas_cache.resident_tiles.len(), 3);
+            window.drop_image(image.clone()).unwrap();
+        });
+        window.update(|window, cx| {
+            window.replace_root(cx, |_, _| crate::Empty);
+            window.draw(cx).clear(cx);
+            assert!(window.image_atlas_cache.resident_tiles.is_empty());
         });
     }
 

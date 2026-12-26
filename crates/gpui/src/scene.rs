@@ -1200,13 +1200,17 @@ impl From<SubpixelSprite> for Primitive {
 #[expect(missing_docs)]
 pub struct PolychromeSprite {
     pub order: DrawOrder,
-    pub pad: u32,
+    /// How much of the color comes from `coarser_bounds` instead of `tile`, from 0 to 1.
+    pub coarser_weight: f32,
     pub tile: AtlasTile,
     pub grayscale: PaddedBool32,
     pub opacity: f32,
     pub bounds: Bounds<ScaledPixels>,
     pub content_mask: ContentMask<ScaledPixels>,
     pub corner_radii: Corners<ScaledPixels>,
+    /// Where the tile's texture holds the same picture at the next smaller mip level, in
+    /// texels. At least one texel on each side, unless `coarser_weight` is 0.
+    pub coarser_bounds: Bounds<ScaledPixels>,
 }
 
 impl From<PolychromeSprite> for Primitive {

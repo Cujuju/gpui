@@ -314,6 +314,50 @@ fn monochrome_sprites_sample_only_inside_their_tile() -> Result<()> {
 
 /// Image bytes are BGRA rows from the top, and the drawn image keeps that orientation and
 /// channel order.
+/// The coarser mip level is blended in by its weight and, like the tile, isn't sampled outside
+/// its bounds.
+#[test]
+fn images_blend_with_their_coarser_level() -> Result<()> {
+    let mut renderer = headless_renderer()?;
+    let atlas = renderer.sprite_atlas();
+    // A black level with a red and white coarser level below it, on green.
+    let mut pixels = [GREEN; 8 * 8];
+    for y in 0..4 {
+        pixels[y * 8..][..4].fill(BLACK);
+    }
+    for y in 4..6 {
+        pixels[y * 8..][..2].copy_from_slice(&[RED, WHITE]);
+    }
+    let mut tile = insert_image(&*atlas, 1, device_size(8, 8), &pixels.map(bgra).concat())?;
+    let origin = tile.bounds.origin;
+    tile.bounds.size = device_size(4, 4);
+
+    for (weight, left, right) in [
+        (0., BLACK, BLACK),
+        (0.5, [128, 0, 0, 255], [128, 128, 128, 255]),
+        (1., RED, WHITE),
+    ] {
+        let mut scene = sprite_scene(tile, 64.);
+        scene.polychrome_sprites[0].coarser_weight = weight;
+        scene.polychrome_sprites[0].coarser_bounds = Bounds {
+            origin: Point {
+                x: ScaledPixels(origin.x.0 as f32),
+                y: ScaledPixels(origin.y.0 as f32 + 4.),
+            },
+            size: Size {
+                width: ScaledPixels(2.),
+                height: ScaledPixels(2.),
+            },
+        };
+        let image = renderer.render_scene_to_image(&scene, device_size(64, 64))?;
+        for y in [0, 32, 63] {
+            assert_pixel(&image, 0, y, left);
+            assert_pixel(&image, 63, y, right);
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn images_draw_their_pixels_in_place() -> Result<()> {
     let mut renderer = headless_renderer()?;
@@ -469,7 +513,8 @@ fn sprite_scene(tile: AtlasTile, side: f32) -> Scene {
     let mut scene = Scene::default();
     scene.insert_primitive(PolychromeSprite {
         order: 0,
-        pad: 0,
+        coarser_weight: 0.,
+        coarser_bounds: Bounds::default(),
         tile,
         grayscale: false.into(),
         opacity: 1.0,

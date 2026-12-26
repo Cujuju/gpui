@@ -3,6 +3,7 @@ mod dispatch;
 mod focus;
 mod frame_records;
 mod image_atlas;
+mod image_mips;
 mod native_view;
 mod prompts;
 mod replay;
@@ -5661,7 +5662,8 @@ impl Window {
         )? {
             self.rendered_frame.insert_primitive(PolychromeSprite {
                 order: 0,
-                pad: 0,
+                coarser_weight: 0.,
+                coarser_bounds: Bounds::default(),
                 grayscale: false.into(),
                 bounds,
                 corner_radii: Default::default(),
@@ -5804,9 +5806,13 @@ impl Window {
         }
 
         let svg_size = svg_bounds.map(|bounds| bounds.size.map(DevicePixels::from));
-        let Some(tile) = self.image_tile_for_paint(&data, frame_index, svg_size)? else {
+        let painted_size = image_bounds.size.scale(self.scale_factor());
+        let Some(image_tile) =
+            self.image_tile_for_paint(&data, frame_index, svg_size, painted_size)?
+        else {
             return Ok(());
         };
+        let tile = image_tile.finer;
 
         let sub_tile = if visible_bounds == image_bounds {
             tile
@@ -5866,10 +5872,15 @@ impl Window {
             .scale(self.scale_factor())
             .clamp_radii_for_quad_size(visible_bounds_snapped.size);
         let opacity = self.element_opacity();
+        let (coarser_bounds, coarser_weight) = match image_tile.coarser {
+            Some(coarser) => (coarser.crop(tile.bounds, sub_tile.bounds), coarser.weight),
+            None => Default::default(),
+        };
 
         self.rendered_frame.insert_primitive(PolychromeSprite {
             order: 0,
-            pad: 0,
+            coarser_weight,
+            coarser_bounds,
             grayscale: grayscale.into(),
             bounds: visible_bounds_snapped,
             content_mask,

@@ -235,7 +235,8 @@ fn tile_scene(tile: AtlasTile) -> Scene {
         }),
         AtlasTextureKind::Polychrome => scene.insert_primitive(PolychromeSprite {
             order: 0,
-            pad: 0,
+            coarser_weight: 0.,
+            coarser_bounds: Bounds::default(),
             tile,
             grayscale: PaddedBool32::from(false),
             opacity: 1.0,
