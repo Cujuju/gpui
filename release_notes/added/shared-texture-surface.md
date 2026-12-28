@@ -1,0 +1,1 @@
+gpui: Add `SharedTexture`, `Window::create_shared_texture`, and Windows D3D11 support for painting GPU textures written by another D3D12, Vulkan, or D3D11 device through `surface()` and `Window::paint_surface`.

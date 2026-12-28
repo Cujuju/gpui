@@ -23,8 +23,11 @@ impl D3D11HeadlessRenderer {
     /// Creates a renderer on the first adapter that supports GPUI's feature level.
     /// Machines without a GPU get the WARP software adapter.
     pub fn new() -> Result<Self> {
-        let devices = DirectXDevices::new().context("Creating DirectX devices")?;
-        let renderer = D3D11Renderer::new_offscreen(&devices, headless_font_rendering_params())
+        Self::with_devices(&DirectXDevices::new().context("Creating DirectX devices")?)
+    }
+
+    pub(crate) fn with_devices(devices: &DirectXDevices) -> Result<Self> {
+        let renderer = D3D11Renderer::new_offscreen(devices, headless_font_rendering_params())
             .context("Creating headless DirectX renderer")?;
         Ok(Self {
             #[cfg(feature = "bench-support")]
@@ -44,6 +47,22 @@ impl D3D11HeadlessRenderer {
         self.renderer.try_resize(size)?;
         self.renderer.render(scene, CLEAR_COLOR)?;
         self.renderer.check_device()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn create_shared_texture(
+        &self,
+        size: Size<DevicePixels>,
+    ) -> Result<gpui::SharedTexture> {
+        self.renderer.create_shared_texture(size)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn handle_device_lost(&mut self) -> Result<()> {
+        let devices = DirectXDevices::new().context("Recreating DirectX devices")?;
+        self.renderer.handle_device_lost(&devices)?;
+        self.renderer.mark_drawable();
+        Ok(())
     }
 
     #[cfg(test)]

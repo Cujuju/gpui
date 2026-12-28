@@ -10,9 +10,10 @@ use std::{
 
 use anyhow::{Context, Result};
 use gpui::{
-    AtlasTextureId, DevicePixels, GpuSpecs, MonochromeSprite, PaintSurface, PaintedPath, PathCurve,
-    PathPaint, PathTile, PlatformAtlas, PolychromeSprite, PrimitiveBatch, Quad, Scene, Shadow,
-    Size, SubpixelSprite, Underline, WindowBackgroundAppearance, quad_depth, quad_depth_scale,
+    AtlasTextureId, Bounds, ContentMask, DevicePixels, GpuSpecs, MonochromeSprite, PaintSurface,
+    PaintedPath, PathCurve, PathPaint, PathTile, PlatformAtlas, PolychromeSprite, PrimitiveBatch,
+    Quad, ScaledPixels, Scene, Shadow, SharedTexture, Size, SubpixelSprite, SurfaceSource,
+    Underline, WindowBackgroundAppearance, quad_depth, quad_depth_scale,
 };
 use gpui_util::ResultExt;
 #[cfg(any(test, feature = "headless-renderer"))]
@@ -41,7 +42,7 @@ use windows::{
                 D3D11_STENCIL_OP_KEEP, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC,
                 D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC, D3D11_VIEWPORT, ID3D11BlendState,
                 ID3D11Buffer, ID3D11DepthStencilState, ID3D11DepthStencilView, ID3D11Device,
-                ID3D11DeviceContext, ID3D11DeviceContext1, ID3D11PixelShader,
+                ID3D11DeviceContext, ID3D11DeviceContext1, ID3D11DeviceContext4, ID3D11PixelShader,
                 ID3D11RasterizerState, ID3D11RenderTargetView, ID3D11SamplerState,
                 ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
                 ID3DUserDefinedAnnotation,
@@ -69,6 +70,7 @@ use crate::FontRenderingParams;
 use crate::directx_atlas::DirectXAtlas;
 use crate::directx_devices::{DirectXDevices, try_to_recover_from_device_lost};
 use crate::directx_renderer::shader_resources::{ShaderModule, ShaderStage, shader_bytes};
+use crate::shared_texture::D3D11SharedTexture;
 
 const RENDER_TARGET_FORMAT: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
 const MAX_INSTANCE_BUFFER_SIZE: usize = 256 * 1024 * 1024;
@@ -131,6 +133,8 @@ pub(crate) struct DirectXRendererDevices {
     pub(crate) device: ID3D11Device,
     pub(crate) device_context: ID3D11DeviceContext,
     device_context1: Option<ID3D11DeviceContext1>,
+    device_context4: Option<ID3D11DeviceContext4>,
+    pub(crate) retired: Arc<AtomicBool>,
     dxgi_device: Option<IDXGIDevice>,
     annotation: Option<ID3DUserDefinedAnnotation>,
 }
@@ -159,6 +163,7 @@ struct DirectXRenderPipelines {
     mono_sprites: PipelineState<MonochromeSprite>,
     subpixel_sprites: PipelineState<SubpixelSprite>,
     poly_sprites: PipelineState<PolychromeSprite>,
+    surfaces: PipelineState<SurfaceInstance>,
 }
 
 struct DirectXGlobalElements {
@@ -199,6 +204,7 @@ impl DirectXRendererDevices {
             dxgi_factory,
             device,
             device_context,
+            retired,
         } = directx_devices;
         let dxgi_device = if disable_direct_composition {
             None
@@ -207,6 +213,7 @@ impl DirectXRendererDevices {
         };
         let annotation = device_context.cast().ok();
         let device_context1 = device_context.cast().ok();
+        let device_context4 = device_context.cast().ok();
 
         Ok(Self {
             adapter: adapter.clone(),
@@ -214,6 +221,8 @@ impl DirectXRendererDevices {
             device: device.clone(),
             device_context: device_context.clone(),
             device_context1,
+            device_context4,
+            retired: retired.clone(),
             dxgi_device,
             annotation,
         })
@@ -308,6 +317,17 @@ impl D3D11Renderer {
     /// Returns the atlas used to store sprites for this renderer.
     pub fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas> {
         self.atlas.clone()
+    }
+
+    /// Creates a shared GPU texture owned by this renderer's D3D11 device.
+    pub fn create_shared_texture(&self, size: Size<DevicePixels>) -> Result<SharedTexture> {
+        let devices = self.devices.as_ref().context("devices missing")?;
+        anyhow::ensure!(
+            devices.device_context4.is_some(),
+            "shared textures require ID3D11DeviceContext4"
+        );
+        let texture = D3D11SharedTexture::new(devices, size)?;
+        Ok(SharedTexture::new(Rc::new(texture)))
     }
 
     #[cfg(feature = "bench-support")]
@@ -440,7 +460,9 @@ impl D3D11Renderer {
 
         self.resources.take();
         self.direct_composition.take();
-        self.devices.take();
+        if let Some(devices) = self.devices.take() {
+            devices.retired.store(true, Ordering::Release);
+        }
 
         #[cfg(debug_assertions)]
         if let Some(device) = old_device {
@@ -504,6 +526,90 @@ impl D3D11Renderer {
         self.pre_draw(&clear_color, depth_scale)?;
         self.upload_scene_buffers(scene)?;
 
+        let mut waited_textures = Vec::new();
+        let draw_result = self
+            .wait_for_shared_textures(scene, &mut waited_textures)
+            .and_then(|()| self.draw_scene_batches(scene, depth_scale));
+        let signal_result = self.signal_shared_textures(&waited_textures, draw_result.is_err());
+        draw_result?;
+        signal_result?;
+        Ok(())
+    }
+
+    fn wait_for_shared_textures(
+        &self,
+        scene: &Scene,
+        waited_textures: &mut Vec<SharedTexture>,
+    ) -> Result<()> {
+        if scene.surfaces.is_empty() {
+            return Ok(());
+        }
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let Some(context4) = devices.device_context4.as_ref() else {
+            return Ok(());
+        };
+        for surface in &scene.surfaces {
+            match &surface.source {
+                SurfaceSource::SharedTexture(texture) => {
+                    let Some(d3d_texture) = texture.as_any().downcast_ref::<D3D11SharedTexture>()
+                    else {
+                        continue;
+                    };
+                    if !d3d_texture.is_usable(&devices.device)
+                        || waited_textures.iter().any(|seen| seen == texture)
+                    {
+                        continue;
+                    }
+                    // SAFETY: `d3d_texture` belongs to `devices.device` and is not lost.
+                    unsafe { context4.Wait(d3d_texture.fence(), d3d_texture.last_signal()) }
+                        .context("waiting on shared texture fence")?;
+                    waited_textures.push(texture.clone());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn signal_shared_textures(
+        &self,
+        waited_textures: &[SharedTexture],
+        flush_on_error: bool,
+    ) -> Result<()> {
+        if waited_textures.is_empty() {
+            return Ok(());
+        }
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let context4 = devices
+            .device_context4
+            .as_ref()
+            .context("ID3D11DeviceContext4 missing")?;
+        let mut first_error = None;
+        for texture in waited_textures {
+            let Some(d3d_texture) = texture.as_any().downcast_ref::<D3D11SharedTexture>() else {
+                continue;
+            };
+            let signal = d3d_texture.last_signal() + 1;
+            // SAFETY: `d3d_texture` was waited on by `context4` in this frame.
+            match unsafe { context4.Signal(d3d_texture.fence(), signal) } {
+                Ok(()) => d3d_texture.set_last_signal(signal),
+                Err(error) if first_error.is_none() => {
+                    first_error =
+                        Some(anyhow::Error::from(error).context("signalling shared texture fence"));
+                }
+                Err(_) => {}
+            }
+        }
+        if flush_on_error {
+            // SAFETY: immediate context is live; flush so writers see the signal after an error.
+            unsafe { devices.device_context.Flush() };
+        }
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    fn draw_scene_batches(&mut self, scene: &Scene, depth_scale: f32) -> Result<()> {
         let annotation = self
             .devices
             .as_ref()
@@ -560,7 +666,9 @@ impl D3D11Renderer {
                 PrimitiveBatch::PolychromeSprites { texture_id, range } => {
                     self.draw_polychrome_sprites(texture_id, range.start, range.len())
                 }
-                PrimitiveBatch::Surfaces(range) => self.draw_surfaces(&scene.surfaces[range]),
+                PrimitiveBatch::Surfaces(range) => {
+                    self.draw_surfaces(&scene.surfaces[range.clone()], range.start)
+                }
                 // Native views are only composited on macOS.
                 PrimitiveBatch::NativeViews(_) => Ok(()),
             }
@@ -837,6 +945,24 @@ impl D3D11Renderer {
             )?;
         }
 
+        if !scene.surfaces.is_empty() {
+            let instances: Vec<SurfaceInstance> = scene
+                .surfaces
+                .iter()
+                .map(|surface| SurfaceInstance {
+                    bounds: surface.bounds,
+                    content_mask: surface.content_mask,
+                    opacity: surface.opacity,
+                    _pad: [0; 3],
+                })
+                .collect();
+            self.pipelines.surfaces.update_buffer(
+                &devices.device,
+                &devices.device_context,
+                &instances,
+            )?;
+        }
+
         Ok(())
     }
 
@@ -982,9 +1108,36 @@ impl D3D11Renderer {
         )
     }
 
-    fn draw_surfaces(&mut self, surfaces: &[PaintSurface]) -> Result<()> {
+    fn draw_surfaces(&mut self, surfaces: &[PaintSurface], start: usize) -> Result<()> {
         if surfaces.is_empty() {
             return Ok(());
+        }
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let batch_params = self
+            .globals
+            .batch_params_buffer
+            .as_ref()
+            .context("batch params buffer missing")?;
+        for (offset, surface) in surfaces.iter().enumerate() {
+            match &surface.source {
+                SurfaceSource::SharedTexture(texture) => {
+                    let Some(d3d_texture) = texture.as_any().downcast_ref::<D3D11SharedTexture>()
+                    else {
+                        continue;
+                    };
+                    if !d3d_texture.is_usable(&devices.device) {
+                        continue;
+                    }
+                    self.pipelines.surfaces.draw_range_with_texture(
+                        &devices.device_context,
+                        slice::from_ref(d3d_texture.shader_resource_view()),
+                        batch_params,
+                        slice::from_ref(&self.globals.sampler),
+                        (start + offset) as u32,
+                        1,
+                    )?;
+                }
+            }
         }
         Ok(())
     }
@@ -1155,6 +1308,13 @@ impl DirectXRenderPipelines {
             16,
             create_blend_state(device)?,
         )?;
+        let surfaces = PipelineState::new(
+            device,
+            "surface_pipeline",
+            ShaderModule::Surface,
+            4,
+            create_premultiplied_blend_state(device)?,
+        )?;
         let opaque_quad_pipeline = OpaqueQuadPipeline::new(device)?;
 
         Ok(Self {
@@ -1168,6 +1328,7 @@ impl DirectXRenderPipelines {
             mono_sprites,
             subpixel_sprites,
             poly_sprites,
+            surfaces,
         })
     }
 }
@@ -1245,6 +1406,17 @@ struct BatchParams {
     start_index: u32,
     _padding: [u32; 3],
 }
+
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+struct SurfaceInstance {
+    bounds: Bounds<ScaledPixels>,
+    content_mask: ContentMask<ScaledPixels>,
+    opacity: f32,
+    _pad: [u32; 3],
+}
+
+const _: () = assert!(std::mem::size_of::<SurfaceInstance>() == 48);
 
 struct StructuredBuffer<T> {
     label: &'static str,
@@ -1722,6 +1894,23 @@ fn create_blend_state(device: &ID3D11Device) -> Result<ID3D11BlendState> {
 }
 
 #[inline]
+fn create_premultiplied_blend_state(device: &ID3D11Device) -> Result<ID3D11BlendState> {
+    let mut desc = D3D11_BLEND_DESC::default();
+    desc.RenderTarget[0].BlendEnable = true.into();
+    desc.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+    desc.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+    desc.RenderTarget[0].SrcBlend = D3D11_BLEND_ONE;
+    desc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+    desc.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
+    desc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
+    desc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8;
+    let mut state = None;
+    // SAFETY: `desc` and `state` are valid for the duration of the call.
+    unsafe { device.CreateBlendState(&desc, Some(&mut state))? };
+    state.context("Creating premultiplied blend state returned no state")
+}
+
+#[inline]
 fn create_opaque_blend_state(device: &ID3D11Device) -> Result<ID3D11BlendState> {
     let mut desc = D3D11_BLEND_DESC::default();
     desc.RenderTarget[0].BlendEnable = false.into();
@@ -1932,6 +2121,7 @@ pub(crate) mod shader_resources {
         MonochromeSprite,
         SubpixelSprite,
         PolychromeSprite,
+        Surface,
     }
 
     #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -1976,6 +2166,8 @@ pub(crate) mod shader_resources {
             (ShaderModule::PolychromeSprite, ShaderStage::Fragment) => {
                 compiled_shader!("polychrome_sprite_ps")
             }
+            (ShaderModule::Surface, ShaderStage::Vertex) => compiled_shader!("surface_vs"),
+            (ShaderModule::Surface, ShaderStage::Fragment) => compiled_shader!("surface_ps"),
         };
         // The build script emits empty placeholders when it cannot run fxc.exe.
         anyhow::ensure!(

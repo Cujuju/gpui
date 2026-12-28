@@ -175,8 +175,6 @@ pub use element::{
     AnyElement, Drawable, Element, Empty, GlobalElementId, IntoElement, ParentElement, Render,
     RenderOnce,
 };
-#[cfg(any(target_os = "macos", target_os = "ios"))]
-pub use elements::surface;
 #[doc(hidden)]
 pub use elements::{__hash_text_macro_location_unstable_do_not_use, InteractiveTextState};
 pub use elements::{
@@ -190,7 +188,7 @@ pub use elements::{
     ScrollStrategy, SpringAnimationElement, Stateful, StatefulInteractiveElement, StyledImage,
     StyledText, Surface, SurfaceSource, Svg, Text, TextLayout, UniformList, UniformListDecoration,
     UniformListFrameState, UniformListScrollHandle, UniformListScrollState, anchored, canvas,
-    container_query, deferred, div, image_cache, img, list, svg, uniform_list,
+    container_query, deferred, div, image_cache, img, list, surface, svg, uniform_list,
 };
 pub use executor::{BackgroundExecutor, ForegroundExecutor, SendForegroundExecutor, TaskExt};
 pub use focus::{FocusHandle, FocusId, WeakFocusHandle};
@@ -253,8 +251,9 @@ pub use platform::{
     MAX_BUTTONS_PER_SIDE, Menu, MenuCommandState, MenuItem, Modifiers, NoopTextSystem,
     OperatingSystem, OsAction, OsMenu, PathPromptOptions, Platform, PlatformAtlas, PlatformDisplay,
     PlatformFrameSignal, PlatformInfo, PlatformInputHandler, PlatformKeyboardLayout,
-    PlatformKeyboardMapper, PlatformTarget, PlatformTextSystem, PlatformWindow, PowerMode,
-    PromptButton, PromptLevel, RequestFrameOptions, ResizeEdge, SystemMenuType, SystemNotification,
+    PlatformKeyboardMapper, PlatformSharedTexture, PlatformTarget, PlatformTextSystem,
+    PlatformWindow, PowerMode, PromptButton, PromptLevel, RequestFrameOptions, ResizeEdge,
+    SharedTexture, SharedTextureHandles, SharedTextureSync, SystemMenuType, SystemNotification,
     SystemNotificationAction, SystemNotificationResponse, TextInputAction, TextInputConfiguration,
     TextInputStateChange, TextRenderingMode, ThermalState, Tiling, TitlebarOptions, UTF16Selection,
     WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowButton, WindowButtonLayout,

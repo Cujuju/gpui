@@ -1226,7 +1226,11 @@ impl MetalRenderer {
         }
 
         for (index, surface) in surfaces.iter().enumerate() {
-            let image_buffer = &surface.image_buffer;
+            let image_buffer = match &surface.source {
+                gpui::SurfaceSource::Surface(image_buffer) => image_buffer,
+                // Shared textures and surface opacity are not implemented on Metal yet.
+                gpui::SurfaceSource::SharedTexture(_) => continue,
+            };
             let texture_size = size(
                 DevicePixels::from(CVPixelBufferGetWidth(image_buffer) as i32),
                 DevicePixels::from(CVPixelBufferGetHeight(image_buffer) as i32),
@@ -1889,7 +1893,8 @@ mod tests {
             order: 0,
             bounds,
             content_mask: ContentMask { bounds },
-            image_buffer: image_buffer.clone(),
+            opacity: 1.0,
+            source: image_buffer.clone().into(),
         });
         drop(image_buffer);
         scene.finish();

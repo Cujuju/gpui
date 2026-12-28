@@ -1,0 +1,1 @@
+gpui: Replace `PaintSurface::image_buffer` with `source: SurfaceSource` and add `opacity: f32` so surfaces can carry cross-platform `SharedTexture` sources alongside Apple `CVPixelBuffer`s. Construct `PaintSurface` with `source: buffer.into()` and `opacity: 1.0`, and match `surface.source` instead of reading `surface.image_buffer`.

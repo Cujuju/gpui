@@ -71,10 +71,6 @@ use gpui_util::{
     collections::{FxHashMap, FxHashSet},
     measure, post_inc,
 };
-#[cfg(any(target_os = "macos", target_os = "ios"))]
-use objc2_core_foundation::CFRetained;
-#[cfg(any(target_os = "macos", target_os = "ios"))]
-use objc2_core_video::CVPixelBuffer;
 use raw_window_handle::{HandleError, HasDisplayHandle, HasWindowHandle};
 use refineable::Refineable;
 use slotmap::SlotMap;
@@ -5883,11 +5879,10 @@ impl Window {
     /// Paint a surface into the scene for the next frame at the current z-index.
     ///
     /// This method should only be called as part of the paint phase of element drawing.
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
     pub fn paint_surface(
         &mut self,
         bounds: Bounds<Pixels>,
-        image_buffer: CFRetained<CVPixelBuffer>,
+        source: impl Into<crate::SurfaceSource>,
     ) {
         use crate::PaintSurface;
 
@@ -5895,11 +5890,13 @@ impl Window {
 
         let bounds = self.snap_bounds(bounds);
         let content_mask = self.snapped_content_mask();
+        let opacity = self.element_opacity();
         self.rendered_frame.insert_primitive(PaintSurface {
             order: 0,
             bounds,
             content_mask,
-            image_buffer,
+            opacity,
+            source: source.into(),
         });
     }
 
@@ -7794,6 +7791,15 @@ impl Window {
     /// Currently returns None on Mac and Windows.
     pub fn gpu_specs(&self) -> Option<GpuSpecs> {
         self.platform_window.gpu_specs()
+    }
+
+    /// Creates a GPU texture shared with another device on the same adapter.
+    pub fn create_shared_texture(&self, size: Size<DevicePixels>) -> Result<crate::SharedTexture> {
+        anyhow::ensure!(
+            size.width.0 > 0 && size.height.0 > 0,
+            "shared texture size must be positive, got {size:?}"
+        );
+        self.platform_window.create_shared_texture(size)
     }
 
     /// Performs the platform's titlebar double-click action where supported.

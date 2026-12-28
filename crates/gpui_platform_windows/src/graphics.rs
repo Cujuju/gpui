@@ -144,4 +144,18 @@ impl GraphicsRenderer {
             Self::Unrendered => None,
         }
     }
+
+    pub(crate) fn create_shared_texture(
+        &self,
+        _size: Size<DevicePixels>,
+    ) -> Result<gpui::SharedTexture> {
+        match *self {
+            #[cfg(feature = "d3d11")]
+            Self::D3D11(ref renderer) => renderer.create_shared_texture(_size),
+            #[cfg(test)]
+            Self::Unrendered => {
+                anyhow::bail!("Cannot create a shared texture on an unrendered test window")
+            }
+        }
+    }
 }

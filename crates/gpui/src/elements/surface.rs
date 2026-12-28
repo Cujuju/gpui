@@ -1,6 +1,6 @@
 use crate::{
     App, Bounds, Element, ElementId, GlobalElementId, InspectorElementId, LayoutId, ObjectFit,
-    Pixels, Style, StyleRefinement, Styled, Window,
+    Pixels, SharedTexture, Style, StyleRefinement, Styled, Window,
 };
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 use objc2_core_foundation::CFRetained;
@@ -14,12 +14,20 @@ pub enum SurfaceSource {
     /// A CoreVideo image buffer
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     Surface(CFRetained<CVPixelBuffer>),
+    /// A GPU texture shared from another device on the same adapter.
+    SharedTexture(SharedTexture),
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 impl From<CFRetained<CVPixelBuffer>> for SurfaceSource {
     fn from(value: CFRetained<CVPixelBuffer>) -> Self {
         SurfaceSource::Surface(value)
+    }
+}
+
+impl From<SharedTexture> for SurfaceSource {
+    fn from(value: SharedTexture) -> Self {
+        SurfaceSource::SharedTexture(value)
     }
 }
 
@@ -31,7 +39,6 @@ pub struct Surface {
 }
 
 /// Create a new surface element.
-#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub fn surface(source: impl Into<SurfaceSource>) -> Surface {
     Surface {
         source: source.into(),
@@ -88,17 +95,9 @@ impl Element for Surface {
         &mut self,
         _global_id: Option<&GlobalElementId>,
         _inspector_id: Option<&InspectorElementId>,
-        #[cfg_attr(
-            not(any(target_os = "macos", target_os = "ios")),
-            allow(unused_variables)
-        )]
         bounds: Bounds<Pixels>,
         _: &mut Self::RequestLayoutState,
         _: &mut Self::PrepaintState,
-        #[cfg_attr(
-            not(any(target_os = "macos", target_os = "ios")),
-            allow(unused_variables)
-        )]
         window: &mut Window,
         _: &mut App,
     ) {
@@ -113,8 +112,15 @@ impl Element for Surface {
                 // TODO: Add support for corner_radii
                 window.paint_surface(new_bounds, surface.clone());
             }
-            #[allow(unreachable_patterns)]
-            _ => {}
+            SurfaceSource::SharedTexture(texture) => {
+                // An unscaled texture covers exactly its own size in device pixels.
+                let size = texture.size().to_pixels(window.scale_factor());
+                let mut new_bounds = self.object_fit.fit(bounds, size);
+                if new_bounds.size == size {
+                    new_bounds.origin = window.pixel_snap_point(new_bounds.origin);
+                }
+                window.paint_surface(new_bounds, texture.clone());
+            }
         }
     }
 }
@@ -122,5 +128,69 @@ impl Element for Surface {
 impl Styled for Surface {
     fn style(&mut self) -> &mut StyleRefinement {
         &mut self.style
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{any::Any, rc::Rc};
+
+    use super::*;
+    use crate::{
+        DevicePixels, IntoElement as _, PlatformSharedTexture, ScaledPixels, SharedTextureHandles,
+        SharedTextureSync, Size, TestAppContext, point, px, size,
+    };
+
+    struct UnwrittenTexture(Size<DevicePixels>);
+
+    impl PlatformSharedTexture for UnwrittenTexture {
+        fn size(&self) -> Size<DevicePixels> {
+            self.0
+        }
+
+        fn is_lost(&self) -> bool {
+            false
+        }
+
+        fn handles(&self) -> SharedTextureHandles<'_> {
+            unimplemented!("painting does not use the handles")
+        }
+
+        fn begin_write(&self) -> SharedTextureSync {
+            unimplemented!("the texture is never written")
+        }
+
+        fn finish_write(&self) {}
+
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+
+    #[gpui::test]
+    fn unscaled_shared_texture_covers_its_own_device_pixels(cx: &mut TestAppContext) {
+        let mut cx = cx.add_empty_window();
+        for scale_factor in [1.0, 1.25, 1.5, 1.75, 2.0] {
+            cx.simulate_scale_factor_change(scale_factor);
+            // Even and odd leftovers put the centred origin on and between device pixels.
+            for side in 1..=40 {
+                for object_fit in [ObjectFit::None, ObjectFit::ScaleDown] {
+                    let texture_size = size(DevicePixels(side), DevicePixels(side));
+                    let texture = SharedTexture::new(Rc::new(UnwrittenTexture(texture_size)));
+                    cx.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
+                        surface(texture)
+                            .object_fit(object_fit)
+                            .size_full()
+                            .into_any_element()
+                    });
+                    cx.update(|window, _| {
+                        assert_eq!(window.scale_factor(), scale_factor);
+                        let painted = window.rendered_frame.scene.surfaces[0].bounds.size;
+                        let side = ScaledPixels(side as f32);
+                        assert_eq!(painted, size(side, side), "at scale {scale_factor}");
+                    });
+                }
+            }
+        }
     }
 }
