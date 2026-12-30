@@ -3,6 +3,18 @@
 These are traps that past changes fell into. For how GPUI works, read the code
 and `docs/`. For what we merge, read [CONTRIBUTING.md](CONTRIBUTING.md).
 
+## Local verification
+
+- While iterating, run the narrowest test: `cargo test -p gpui --lib keymap::`.
+- Before pushing, run `node ~/.claude/skills/cujuju/verify/cli.mjs` from the
+  repository root instead of workspace-wide Cargo commands. It checks the crates
+  a change can affect, and everything when it can't tell. Add `--explain` to
+  preview the selection. The rules are in [verify.config.mjs](verify.config.mjs).
+- Add `--full` when merging upstream or before an application adopts a new
+  revision. CI doesn't run on this fork, so nothing else runs the full set.
+- It covers the current OS only and doesn't build the docs or website. Name
+  the platforms you didn't test in the PR.
+
 ## Public API and dependencies
 
 - When a bug lives in a dependency (wgpu, Swash, cosmic-text, ...), fix or
