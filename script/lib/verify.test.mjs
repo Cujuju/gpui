@@ -36,6 +36,11 @@ test("gpui and gpui_platform are always tested together", () => {
   }
 });
 
+test("the visual test crate is checked without test-support", () => {
+  // compare_scenes builds without it, and nothing else builds it that way.
+  assert.ok(plan(["crates/gpui_visual_tests/src/compare.rs"]).names.includes("check without test-support"));
+});
+
 test("a nested crate owns its files", () => {
   const { affected } = plan(["crates/refineable/derive_refineable/src/derive_refineable.rs"]);
   assert.ok(affected.includes("gpui_derive_refineable"));

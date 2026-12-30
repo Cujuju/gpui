@@ -92,10 +92,10 @@ export function steps({ reason, affected, drawn }, changed, exists) {
   }
   if (affected.length) {
     result.push(cargo('clippy', 'clippy', '--locked', ...only(affected), '--release', '--all-targets', '--all-features', '--', '--deny', 'warnings'));
+    // Dev-dependencies and --all-features turn on test-support in every other build.
+    result.push(cargo('check without test-support', 'check', '--locked', ...only(affected)));
   }
   if (tested.length) {
-    // Dev-dependencies and --all-features turn on test-support in every other build.
-    result.push(cargo('check without test-support', 'check', '--locked', ...only(tested)));
     // Clippy compiles the examples and benchmarks, so the test build leaves them out.
     result.push(cargo('tests', ...LEAK_DETECTION, 'test', '--locked', ...only(tested), '--lib', '--bins', '--tests', '--no-fail-fast'));
     result.push(cargo('doctests', ...LEAK_DETECTION, 'test', '--locked', ...only(tested), '--doc', '--no-fail-fast'));
