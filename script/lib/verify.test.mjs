@@ -44,9 +44,30 @@ test("dev-dependencies add the crate that tests with them, not its users", () =>
   assert.deepEqual(dependents(graph, ["changed"]), ["changed", "tester", "user"]);
 });
 
-test("slow rendering tests run only for crates they render with", () => {
-  assert.ok(plan(["crates/gpui/src/scene.rs"]).names.includes("visual tests"));
-  assert.ok(!plan(["crates/gpui_platform_web/src/gpui_platform_web.rs"]).names.includes("visual tests"));
+test("visual tests run unless no changed file is drawn", () => {
+  const draws = (...files) => plan(files).names.includes("visual tests");
+  for (const file of [
+    "crates/gpui/src/scene.rs",
+    "crates/gpui/src/key_dispatch.rs",
+    // Scenes press keys.
+    "crates/gpui/src/keymap.rs",
+    "crates/gpui/src/platform/keystroke.rs",
+    "crates/gpui_platform_windows/src/direct_write.rs",
+    "crates/gpui_visual_tests/src/scenes/text.rs",
+    "crates/gpui_visual_tests/tests/invariants.rs",
+    "crates/sum_tree/src/sum_tree.rs",
+  ]) {
+    // Whether a backend is drawn depends on the host, as in Cargo's graph.
+    if (file.includes("windows") && process.platform !== "win32") continue;
+    assert.ok(draws(file), file);
+    assert.ok(draws(file, "crates/gpui/src/bench.rs"), `${file} beside a benchmark change`);
+  }
+  assert.ok(!draws("crates/gpui_platform_web/src/gpui_platform_web.rs"));
+
+  const undrawn = plan(["crates/gpui/src/bench.rs", "crates/gpui_platform_windows/src/clipboard.rs"]);
+  assert.ok(!undrawn.names.includes("visual tests"));
+  assert.ok(undrawn.names.includes("tests"));
+  assert.ok(undrawn.affected.includes("gpui_visual_tests"), "Clippy still compiles them");
 });
 
 test("prose runs no Cargo tests", () => {

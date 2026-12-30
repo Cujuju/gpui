@@ -7,6 +7,13 @@ import path from 'node:path';
 const NOT_BUILT = /^(?:docs|release_notes|website|\.agents|\.claude|\.github\/workflows)\/|^[^/]+\.md$|^\.gitignore$|^\.config\/typos\.toml$/;
 // Other crates include these with `#[path]`, which Cargo's dependency graph does not show.
 export const SHARED_SOURCE = /^crates\/gpui_platform\/tests\/(?:native|desktop)\//;
+// The visual tests draw through TestAppContext with only the text system and headless renderer of
+// a backend, so they never run these files. Clippy still compiles them. Files not listed run them.
+const NOT_DRAWN = new RegExp([
+  '^crates/(?!gpui_visual_tests/)[^/]+/(?:benches|examples|tests)/',
+  '^crates/gpui/src/(?:bench|app/(?:bench_context|test_app_context_tests|visual_test_context)|platform/(?:app_menu|visual_test))\\.rs$',
+  '^crates/gpui_platform_windows/src/(?:clipboard|destination_list|dialog|dispatcher|display|keyboard|messages|platform|platform/.+|system_notifications|system_settings|vsync|vsync_worker|window|window/.+)\\.rs$',
+].join('|'));
 const VISUAL_TESTS = 'gpui_visual_tests';
 // Too large for the repository, so each checkout downloads it once.
 const CJK_FONT = 'crates/gpui_visual_tests/fonts/noto/NotoSansCJKsc-Regular.otf';
@@ -44,12 +51,15 @@ export function dependents(packages, changed) {
   return [...new Set([...affected, ...testsOnly.map(({ name }) => name)])].sort();
 }
 
+/** @typedef {{ reason: string | null, affected: string[], drawn: boolean }} Selection */
+
 /** @param {{ packages: Package[], changed: string[], full?: boolean, exists: (file: string) => boolean }} input
- * @returns {{ reason: string | null, affected: string[] }} */
+ * @returns {Selection} */
 export function select({ packages, changed, full = false, exists }) {
-  const everything = (/** @type {string} */ reason) => ({ reason, affected: packages.map(({ name }) => name).sort() });
+  const everything = (/** @type {string} */ reason) => ({ reason, affected: packages.map(({ name }) => name).sort(), drawn: true });
   if (full) return everything('--full');
   const direct = new Set();
+  const drawn = new Set();
   const innermost = [...packages].sort((a, b) => b.dir.length - a.dir.length);
   for (const file of changed) {
     if (NOT_BUILT.test(file)) continue;
@@ -59,12 +69,13 @@ export function select({ packages, changed, full = false, exists }) {
     // Fixtures, shaders and manifests are read by paths that the dependency graph does not show.
     if (!owner || !file.endsWith('.rs') || file === `${owner.dir}/build.rs`) return everything(`untraceable ${file}`);
     direct.add(owner.name);
+    if (!NOT_DRAWN.test(file)) drawn.add(owner.name);
   }
-  return { reason: null, affected: dependents(packages, direct) };
+  return { reason: null, affected: dependents(packages, direct), drawn: dependents(packages, drawn).includes(VISUAL_TESTS) };
 }
 
-/** @param {{ reason: string | null, affected: string[] }} selection @param {string[]} changed @param {(file: string) => boolean} exists */
-export function steps({ reason, affected }, changed, exists) {
+/** @param {Selection} selection @param {string[]} changed @param {(file: string) => boolean} exists */
+export function steps({ reason, affected, drawn }, changed, exists) {
   const cargo = (/** @type {string} */ name, /** @type {string[]} */ ...args) =>
     ({ name, command: ['cargo', ...args], resources: 'exclusive' });
   const only = (/** @type {string[]} */ names) => names.flatMap((name) => ['-p', name]);
@@ -87,7 +98,7 @@ export function steps({ reason, affected }, changed, exists) {
     result.push(cargo('tests', ...LEAK_DETECTION, 'test', '--locked', ...only(tested), '--lib', '--bins', '--tests', '--no-fail-fast'));
     result.push(cargo('doctests', ...LEAK_DETECTION, 'test', '--locked', ...only(tested), '--doc', '--no-fail-fast'));
   }
-  if (affected.includes(VISUAL_TESTS)) {
+  if (drawn) {
     if (!exists(CJK_FONT)) {
       result.push({ name: 'visual test font', command: ['bash', 'crates/gpui_visual_tests/fonts/fetch-cjk-font.sh'], resources: 'light', prerequisite: true });
     }
