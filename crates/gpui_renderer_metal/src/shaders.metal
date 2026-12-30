@@ -44,8 +44,8 @@ float4 over(float4 below, float4 above);
 float radians(float degrees);
 
 struct PreparedBackground {
-  float4 color0 [[flat]];
-  float4 color1 [[flat]];
+  // Unused by gradients.
+  float4 color [[flat]];
   uint tag [[flat]];
 };
 
@@ -111,7 +111,7 @@ fragment float4 quad_fragment(QuadFragmentInput input [[stage_in]],
                               constant Quad *quads
                               [[buffer(QuadInputIndex_Quads)]]) {
   if ((input.quad_id & SIMPLE_PRIMITIVE_FLAG) != 0u) {
-    return input.background.color0;
+    return input.background.color;
   }
 
   Quad quad = quads[input.quad_id];
@@ -888,7 +888,7 @@ fragment float4 path_tile_fragment(
   float2 center = floor(input.position.xy) + 0.5;
   if (input.background.tag == 0u &&
       (any(center < input.curve_box.xy) || any(center > input.curve_box.zw))) {
-    return input.background.color0;
+    return input.background.color;
   }
   PathTile tile = tiles[input.tile_id];
   PathPaint paint = paints[tile.paint];
@@ -1248,22 +1248,64 @@ float4 over(float4 below, float4 above) {
 PreparedBackground prepare_background(Background background) {
   PreparedBackground prepared;
   prepared.tag = background.tag;
-  prepared.color1 = float4(0.0);
+  prepared.color = hsla_to_rgba(background.solid);
+  return prepared;
+}
 
+bool is_gradient(uint background_tag) {
+  return background_tag == 1u || background_tag == 4u || background_tag == 5u;
+}
+
+// Returns the position along the gradient, on the scale of the stop positions.
+float gradient_progress(Background background, float2 origin, float2 size,
+                        float2 position) {
   if (background.tag == 1u) {
-    prepared.color0 = hsla_to_rgba(background.colors[0].color);
-    prepared.color1 = hsla_to_rgba(background.colors[1].color);
-    // Interpolating in Oklab means converting the endpoints once rather
-    // than at every stop evaluation.
-    if (background.color_space == 1u) {
-      prepared.color0 = srgb_to_oklab(prepared.color0);
-      prepared.color1 = srgb_to_oklab(prepared.color1);
+    // -90 degrees to match the CSS gradient angle.
+    float radians = (fmod(background.geometry[0], 360.0) - 90.0) * (M_PI_F / 180.0);
+    float2 direction = float2(cos(radians), sin(radians));
+    float extent = dot(abs(direction), size);
+    if (extent <= 0.0) {
+      return background.stops.positions[0];
     }
-  } else {
-    prepared.color0 = hsla_to_rgba(background.solid);
+    float2 center = origin + size * 0.5;
+    return 0.5 + dot(position - center, direction) / extent;
   }
 
-  return prepared;
+  float2 radius =
+      background.tag == 4u
+          ? float2(background.geometry[2]) * min(size.x, size.y)
+          : float2(background.geometry[2], background.geometry[3]) * size;
+  if (min(radius.x, radius.y) <= 0.0) {
+    return background.stops.positions[MAX_GRADIENT_STOPS - 1];
+  }
+  float2 center =
+      origin + float2(background.geometry[0], background.geometry[1]) * size;
+  return length((position - center) / radius);
+}
+
+float4 gradient_stop_color(uint color, uint color_space) {
+  uint4 channels = uint4(color >> 24, color >> 16, color >> 8, color) & 0xFFu;
+  float4 srgb = float4(channels) / 255.0;
+  return color_space == 1u ? srgb_to_oklab(srgb) : srgb;
+}
+
+float4 gradient_color(Background background, float progress) {
+  // The last stop at or before the position, so the color switches at a hard edge.
+  uint from = 0u;
+  for (uint i = 1u; i < MAX_GRADIENT_STOPS; i++) {
+    if (background.stops.positions[i] <= progress) {
+      from = i;
+    }
+  }
+  uint to = min(from + 1u, uint(MAX_GRADIENT_STOPS) - 1u);
+  float start = background.stops.positions[from];
+  float end = background.stops.positions[to];
+  float t = end > start ? saturate((progress - start) / (end - start)) : 0.0;
+  uint color_space = uint(background.color_space);
+  float4 color =
+      mix(gradient_stop_color(background.stops.colors[from], color_space),
+          gradient_stop_color(background.stops.colors[to], color_space), t);
+  return color_space == 1u ? oklab_to_srgb(color) : color;
 }
 
 // Ordered (Bayer 4x4) dither threshold, remapped to [-1, +1].
@@ -1277,7 +1319,7 @@ float dither_offset(float2 position) {
 
 float4 background_color(PreparedBackground prepared, Background background,
                         Bounds_ScaledPixels bounds, float2 position) {
-  float4 color = prepared.color0;
+  float4 color = prepared.color;
   if (prepared.tag == 0u) {
     return color;
   }
@@ -1285,38 +1327,20 @@ float4 background_color(PreparedBackground prepared, Background background,
   float2 origin = float2(bounds.origin.x, bounds.origin.y);
   float2 size = float2(bounds.size.width, bounds.size.height);
 
-  switch (prepared.tag) {
-    case 1: {
-      // -90 degrees to match the CSS gradient angle.
-      float radians = (fmod(background.gradient_angle_or_pattern_height, 360.0) - 90.0) *
-                      (M_PI_F / 180.0);
-      float2 direction = float2(cos(radians), sin(radians));
-      float extent = dot(abs(direction), size);
-      float t = 0.0;
-      if (extent > 0.0) {
-        float2 center = origin + size * 0.5;
-        float progress = 0.5 + dot(position - center, direction) / extent;
-        float start = background.colors[0].percentage;
-        float end = background.colors[1].percentage;
-        if (end > start) {
-          t = saturate((progress - start) / (end - start));
-        } else {
-          t = step(start, progress);
-        }
-      }
-      color = mix(prepared.color0, prepared.color1, t);
-      if (background.color_space == 1u) {
-        color = oklab_to_srgb(color);
-      }
+  if (is_gradient(prepared.tag)) {
+    color = gradient_color(background,
+                           gradient_progress(background, origin, size, position));
 
-      // Dither to reduce banding in gradients (especially dark/alpha).
-      float dither = dither_offset(position);
-      color.rgb += dither * 1.0 / 255.0;
-      color.a += dither * 1.5 / 255.0;
-      break;
-    }
+    // Dither to reduce banding in gradients (especially dark/alpha).
+    float dither = dither_offset(position);
+    color.rgb += dither * 1.0 / 255.0;
+    color.a += dither * 1.5 / 255.0;
+    return color;
+  }
+
+  switch (prepared.tag) {
     case 2: {
-      float pattern_height_encoded = background.gradient_angle_or_pattern_height;
+      float pattern_height_encoded = background.geometry[0];
       float pattern_width = (pattern_height_encoded / 65535.0) / 255.0;
       float pattern_interval = fmod(pattern_height_encoded, 65535.0) / 255.0;
       float pattern_height = pattern_width + pattern_interval;
@@ -1333,7 +1357,7 @@ float4 background_color(PreparedBackground prepared, Background background,
     }
     case 3: {
       // checkerboard
-      float cell_size = background.gradient_angle_or_pattern_height;
+      float cell_size = background.geometry[0];
       float2 relative_position = position - origin;
       float x_index = floor(relative_position.x / cell_size);
       float y_index = floor(relative_position.y / cell_size);
