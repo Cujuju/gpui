@@ -11,7 +11,7 @@ export const SHARED_SOURCE = /^crates\/gpui_platform\/tests\/(?:native|desktop)\
 // a backend, so they never run these files. Clippy still compiles them. Files not listed run them.
 const NOT_DRAWN = new RegExp([
   '^crates/(?!gpui_visual_tests/)[^/]+/(?:benches|examples|tests)/',
-  '^crates/gpui/src/(?:bench|app/(?:bench_context|test_app_context_tests|visual_test_context)|platform/(?:app_menu|visual_test))\\.rs$',
+  '^crates/gpui/src/(?:bench|app/(?:bench_context|test_app_context_tests|visual_test_context)|platform/visual_test)\\.rs$',
   '^crates/gpui_platform_windows/src/(?:clipboard|destination_list|dialog|dispatcher|display|keyboard|messages|platform|platform/.+|system_notifications|system_settings|vsync|vsync_worker|window|window/.+)\\.rs$',
 ].join('|'));
 const VISUAL_TESTS = 'gpui_visual_tests';
@@ -94,6 +94,8 @@ export function steps({ reason, affected, drawn }, changed, exists) {
     result.push(cargo('clippy', 'clippy', '--locked', ...only(affected), '--release', '--all-targets', '--all-features', '--', '--deny', 'warnings'));
   }
   if (tested.length) {
+    // Dev-dependencies and --all-features turn on test-support in every other build.
+    result.push(cargo('check without test-support', 'check', '--locked', ...only(tested)));
     // Clippy compiles the examples and benchmarks, so the test build leaves them out.
     result.push(cargo('tests', ...LEAK_DETECTION, 'test', '--locked', ...only(tested), '--lib', '--bins', '--tests', '--no-fail-fast'));
     result.push(cargo('doctests', ...LEAK_DETECTION, 'test', '--locked', ...only(tested), '--doc', '--no-fail-fast'));
@@ -104,9 +106,13 @@ export function steps({ reason, affected, drawn }, changed, exists) {
     }
     result.push({ ...cargo('visual tests', 'test', '--locked', '--release', '-p', VISUAL_TESTS, '--no-fail-fast'), needsBuild: true });
   }
+  // On desktop hosts gpui_platform uses gpui and gpui tests with gpui_platform, so neither is affected alone.
   if (affected.includes('gpui')) {
-    result.push(cargo('example tests', 'test', '--locked', '-p', 'gpui', '--examples', '--features', 'test-support', '--no-fail-fast'));
-    result.push(cargo('hot reload tests', 'test', '--locked', '-p', 'gpui', '--lib', '--features', 'hot-reload', 'hot_reload::'));
+    // Cargo silently skips these targets without the feature.
+    result.push(cargo('test-support tests', ...LEAK_DETECTION, 'test', '--locked', '-p', 'gpui', '-p', 'gpui_platform',
+      '--features', 'gpui/test-support,gpui_platform/test-support', '--examples', '--test', 'visual', '--no-fail-fast'));
+    result.push(cargo('hot reload tests', ...LEAK_DETECTION, 'test', '--locked', '-p', 'gpui', '--lib', '--features', 'hot-reload', 'hot_reload::'));
+    result.push(cargo('check without default features', 'check', '--locked', '-p', 'gpui_platform', '--no-default-features'));
   }
   return result;
 }

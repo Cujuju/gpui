@@ -28,6 +28,14 @@ test("a change tests its crate and the crates that use it", () => {
   }
 });
 
+test("gpui and gpui_platform are always tested together", () => {
+  // The step for targets that need test-support relies on this.
+  for (const file of ["crates/gpui/src/app.rs", "crates/gpui_platform/src/gpui_platform.rs"]) {
+    const { affected } = plan([file]);
+    assert.ok(affected.includes("gpui") && affected.includes("gpui_platform"), file);
+  }
+});
+
 test("a nested crate owns its files", () => {
   const { affected } = plan(["crates/refineable/derive_refineable/src/derive_refineable.rs"]);
   assert.ok(affected.includes("gpui_derive_refineable"));
@@ -49,7 +57,8 @@ test("visual tests run unless no changed file is drawn", () => {
   for (const file of [
     "crates/gpui/src/scene.rs",
     "crates/gpui/src/key_dispatch.rs",
-    // Scenes press keys.
+    // Every app sets up menus, and scenes press keys.
+    "crates/gpui/src/platform/app_menu.rs",
     "crates/gpui/src/keymap.rs",
     "crates/gpui/src/platform/keystroke.rs",
     "crates/gpui_platform_windows/src/direct_write.rs",
@@ -104,7 +113,8 @@ test("--full runs every step", () => {
   assert.deepEqual(affected, everyCrate);
   assert.deepEqual(names, [
     "format", "selection tests", "release notes", "script tests", "clippy",
-    "tests", "doctests", "visual tests", "example tests", "hot reload tests",
+    "check without test-support", "tests", "doctests", "visual tests",
+    "test-support tests", "hot reload tests", "check without default features",
   ]);
 });
 
