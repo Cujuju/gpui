@@ -1,35 +1,39 @@
 //! Path fills by per-pixel winding.
 //!
-//! [`PathBuilder`](crate::PathBuilder) turns contours into closed chains of
-//! monotone quadratic curves. To paint the resulting [`Path`](crate::Path), we compute the
-//! winding number at each pixel on the GPU, as in Eric Lengyel's Slug: we
-//! cast rays leftward and upward from the pixel and count crossings with the
-//! path's curves. Crossings within the pixel contribute partial winding to
-//! approximate coverage across its area. Coverage is then determined by the
-//! fill rule.
+//! [`PathBuilder`](crate::PathBuilder) turns contours into closed chains of monotone
+//! quadratic curves. To paint the resulting [`Path`](crate::Path), we compute the
+//! path's winding on the GPU, averaged over the area of each pixel: every curve
+//! contributes the area to its right inside the pixel, times its direction. This is
+//! exact for straight pieces and very close for curves. Coverage is then determined
+//! by the fill rule.
 //!
-//! To reduce the number of curves tested against each ray, we preprocess the
-//! path on the CPU, binning its curves into square cells. Each cell lists the
-//! curves intersecting or near it. The cell size is chosen per path to balance
-//! the cost of binning against the cost of shading (see `cell_size`).
+//! The average is exact where the path does not overlap itself inside a pixel. Where
+//! it does, a partly covered pixel counts overlapping parts twice, up to full
+//! coverage, and parts of opposite direction cancel.
 //!
-//! Curves outside a cell's list cannot contribute partial winding, so the
-//! binner sums their winding contributions along a leftward ray from the
-//! cell's top-left corner into a *backdrop*. For each pixel, the shader starts
-//! with this backdrop and adds the contributions of the listed curves. It also
-//! corrects the backdrop to account for unlisted curves' contribution between the
-//! corner and the pixel.
+//! To reduce the number of curves tested at each pixel, we preprocess the path on
+//! the CPU, as in Eric Lengyel's Slug, binning its curves into square cells of whole
+//! pixels. Each cell lists the curves that touch it. The cell size is chosen per
+//! path to balance the cost of binning against the cost of shading (see
+//! `cell_size`).
+//!
+//! Unlisted curves right of a cell contribute nothing. Those left of it cannot
+//! contribute partial winding, so the binner sums their winding contributions along
+//! a leftward ray from the cell's top-left corner into a *backdrop*. For each pixel,
+//! the shader starts with this backdrop and adds the contributions of the listed
+//! curves. It also corrects the backdrop to account for unlisted curves'
+//! contribution between the corner and the pixel's rows.
 //!
 //! Neighboring cells with the same curve list and backdrop are merged into
 //! rectangular [`PathTile`]s, which are uploaded to and drawn by the GPU. For
-//! example, a large rectangle can become nine tiles: four corners, four edges,
-//! and an interior.
+//! example, a large rectangle can become nine tiles: four corners, four edges, and
+//! an interior.
 
 use crate::{Bounds, PathCurve, PathTile, Point, ScaledPixels, point};
 use std::cell::RefCell;
 
-/// A tile lists every curve within this distance of its bounds. Any other curve
-/// is more than half a pixel away from the tile, so it cannot contribute partial winding.
+/// A pixel is partly covered when the path comes within half a pixel of its center, so
+/// tiles are trimmed to this distance from their curves.
 /// The extra 1/256 covers the rasterizer snapping tile edges to its subpixel grid.
 const MARGIN: f32 = 0.5 + 1.0 / 256.0;
 
@@ -191,7 +195,7 @@ struct Binner {
     /// The path's curves, scaled into device pixels.
     input: Vec<PathCurve>,
     spans: Vec<Span>,
-    /// Per cell, where its list ends in `keys`. Reused while binning, as in a
+    /// Per cell, where its list ends in `listings`. Reused while binning, as in a
     /// counting sort: `find_spans` stores each cell's count here, and
     /// `fill_cells` turns the counts into starts and advances them as it
     /// fills each list.
@@ -199,8 +203,8 @@ struct Binner {
     /// Per cell, the winding steps of curves crossing its row's top to its
     /// left, other than those it lists.
     steps: Vec<i32>,
-    /// Each cell's listings: a curve's leftmost x above its index.
-    keys: Vec<u64>,
+    /// Each cell's listings: the indices of its curves, in order.
+    listings: Vec<u32>,
     /// The current row's runs.
     runs: Vec<Run>,
     /// The previous row's runs, whose tiles the current row can extend down.
@@ -215,7 +219,7 @@ thread_local! {
 struct Span {
     cell: usize,
     count: usize,
-    key: u64,
+    curve: u32,
 }
 
 impl Binner {
@@ -245,17 +249,18 @@ impl Binner {
         self.steps.clear();
         self.steps.resize(cells, 0);
         for (index, curve) in self.input.iter().enumerate() {
-            // This key sorts curves by leftmost x, which is used by the shader's early exit;
-            // then by index, so that curves are totally ordered.
-            let key = u64::from(ordered_bits(curve.min_x())) << 32 | index as u64;
-            for row in grid.row_of(curve.p0.y - MARGIN)..=grid.row_of(curve.p1.y + MARGIN) {
+            for row in grid.row_of(curve.p0.y)..=grid.row_of(curve.p1.y) {
                 let row_top = grid.y(row);
-                let (low, high) = curve.x_range(row_top - MARGIN, grid.y(row + 1) + MARGIN);
-                let first = grid.column_of(low - MARGIN);
-                let last = grid.column_of(high + MARGIN);
+                let (low, high) = curve.x_range(row_top, grid.y(row + 1));
+                let first = grid.column_of(low);
+                let last = grid.column_of(high);
                 let cell = row * grid.columns + first;
                 let count = last + 1 - first;
-                self.spans.push(Span { cell, count, key });
+                self.spans.push(Span {
+                    cell,
+                    count,
+                    curve: index as u32,
+                });
                 for listings in self
                     .cell_ends
                     .get_mut(cell..cell + count)
@@ -283,27 +288,19 @@ impl Binner {
             *end = total;
             total += count;
         }
-        self.keys.clear();
-        self.keys.resize(total, 0);
+        self.listings.clear();
+        self.listings.resize(total, 0);
         for span in &self.spans {
             for cursor in self
                 .cell_ends
                 .get_mut(span.cell..span.cell + span.count)
                 .unwrap_or_default()
             {
-                if let Some(key) = self.keys.get_mut(*cursor) {
-                    *key = span.key;
+                if let Some(listing) = self.listings.get_mut(*cursor) {
+                    *listing = span.curve;
                 }
                 *cursor += 1;
             }
-        }
-        let mut start = 0;
-        for &end in &self.cell_ends {
-            self.keys
-                .get_mut(start..end)
-                .unwrap_or_default()
-                .sort_unstable();
-            start = end;
         }
     }
 
@@ -312,14 +309,14 @@ impl Binner {
             input,
             steps,
             cell_ends,
-            keys,
+            listings,
             runs,
             above,
             ..
         } = self;
         let mut tiles: Vec<PathTile> = Vec::new();
         // Each listing is copied at most once.
-        let mut curves = Vec::with_capacity(keys.len());
+        let mut curves = Vec::with_capacity(listings.len());
         above.clear();
         let mut cell_start = 0;
         for row in 0..grid.rows {
@@ -337,7 +334,7 @@ impl Binner {
                     fills(backdrop, even_odd).then(|| (cell.top_left(), cell.bottom_right()))
                 } else {
                     let mut measure = Measure::new(cell, backdrop);
-                    for curve in listed(keys, input, list) {
+                    for curve in listed(listings, input, list) {
                         measure.add(curve);
                     }
                     measure.quad(even_odd)
@@ -355,7 +352,7 @@ impl Binner {
                     tile: 0,
                 };
                 match runs.last_mut() {
-                    Some(last) if last.end == run.start && last.shades_like(&run, keys) => {
+                    Some(last) if last.end == run.start && last.shades_like(&run, listings) => {
                         last.end = run.end;
                         extend_quad(&mut last.top_left, &mut last.bottom_right, &run);
                     }
@@ -371,7 +368,9 @@ impl Binner {
                     .is_some()
                 {}
                 let matching = above_runs.next_if(|other| {
-                    other.start == run.start && other.end == run.end && other.shades_like(run, keys)
+                    other.start == run.start
+                        && other.end == run.end
+                        && other.shades_like(run, listings)
                 });
                 run.tile = match matching {
                     Some(above_run) => {
@@ -386,7 +385,7 @@ impl Binner {
                         // filled for pixels outside this box.
                         let mut curves_top_left = point(f32::INFINITY, f32::INFINITY);
                         let mut curves_bottom_right = point(f32::NEG_INFINITY, f32::NEG_INFINITY);
-                        for curve in listed(keys, input, run.list) {
+                        for curve in listed(listings, input, run.list) {
                             // The rasterizer snaps tile edges to its subpixel grid, so it can
                             // shade a pixel just outside a tile. Where the tile is trimmed, that
                             // pixel would also be outside the box, and be wrongly filled. Dilate
@@ -423,16 +422,6 @@ impl Binner {
     }
 }
 
-/// Maps finite floats to integers in the same order.
-fn ordered_bits(x: f32) -> u32 {
-    let bits = x.to_bits();
-    if bits >> 31 == 1 {
-        !bits
-    } else {
-        bits | 1 << 31
-    }
-}
-
 /// Consecutive cells in a row, over columns `start..end`, that would be
 /// shaded identically.
 #[derive(Clone, Copy)]
@@ -440,7 +429,7 @@ struct Run {
     start: usize,
     end: usize,
     backdrop: i32,
-    /// The cells' list, as a range of `keys`.
+    /// The cells' list, as a range of `listings`.
     list: (usize, usize),
     top_left: Point<f32>,
     bottom_right: Point<f32>,
@@ -449,9 +438,9 @@ struct Run {
 
 impl Run {
     /// Whether the two have the same backdrop and list the same curves.
-    fn shades_like(&self, other: &Run, keys: &[u64]) -> bool {
+    fn shades_like(&self, other: &Run, listings: &[u32]) -> bool {
         self.backdrop == other.backdrop
-            && keys.get(self.list.0..self.list.1) == keys.get(other.list.0..other.list.1)
+            && listings.get(self.list.0..self.list.1) == listings.get(other.list.0..other.list.1)
     }
 }
 
@@ -463,16 +452,17 @@ fn extend_quad(top_left: &mut Point<f32>, bottom_right: &mut Point<f32>, run: &R
     bottom_right.y = bottom_right.y.fast_max(run.bottom_right.y);
 }
 
-/// The curves in a range of `keys`.
+/// The curves in a range of `listings`.
 fn listed<'a>(
-    keys: &'a [u64],
+    listings: &'a [u32],
     input: &'a [PathCurve],
     list: (usize, usize),
 ) -> impl Iterator<Item = &'a PathCurve> {
-    keys.get(list.0..list.1)
+    listings
+        .get(list.0..list.1)
         .unwrap_or_default()
         .iter()
-        .filter_map(move |&key| input.get(key as u32 as usize))
+        .filter_map(move |&curve| input.get(curve as usize))
 }
 
 struct Grid {
@@ -485,9 +475,9 @@ struct Grid {
 
 impl Grid {
     fn covering(min: Point<f32>, max: Point<f32>, curves: usize, length: f32) -> Option<Self> {
-        let left = (min.x - MARGIN).floor();
-        let top = (min.y - MARGIN).floor();
-        let size = point(max.x + MARGIN - left, max.y + MARGIN - top);
+        let left = min.x.floor();
+        let top = min.y.floor();
+        let size = point(max.x - left, max.y - top);
         if !(size.x.is_finite() && size.y.is_finite()) {
             return None;
         }

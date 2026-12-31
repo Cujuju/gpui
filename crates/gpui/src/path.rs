@@ -557,7 +557,8 @@ impl PathCurve {
             if from == to {
                 return;
             }
-            // Horizontal curves are kept: upward rays cross them.
+            // Horizontal curves cover no area, but the shader needs every endpoint of a
+            // closed chain to correct its backdrops.
             let (p0, p1, sign) = downward(from, to);
             let ctrl = point(
                 monotone.ctrl.x.clamp(p0.x.min(p1.x), p0.x.max(p1.x)),
