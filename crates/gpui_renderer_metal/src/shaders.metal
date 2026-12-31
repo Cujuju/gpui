@@ -610,6 +610,58 @@ fragment float4 shadow_fragment(ShadowFragmentInput input [[stage_in]],
   return input.color * float4(1., 1., 1., alpha);
 }
 
+struct HairlineFragmentInput {
+  float4 position [[position]];
+  float4 color [[flat]];
+  uint hairline_id [[flat]];
+};
+
+// Covers each pixel center less than a pixel from the line, with room for vertex rounding.
+constant float HAIRLINE_REACH = 1. + 1. / 16.;
+
+vertex HairlineFragmentInput hairline_vertex(
+    uint vertex_id [[vertex_id]], uint hairline_id [[instance_id]],
+    constant Hairline *hairlines [[buffer(HairlineInputIndex_Hairlines)]],
+    constant Size_DevicePixels *viewport_size
+    [[buffer(GlobalInputIndex_ViewportSize)]]) {
+  Hairline hairline = hairlines[hairline_id];
+  bool steep = hairline.steep != 0u;
+
+  float first = steep ? hairline.bounds.origin.y : hairline.bounds.origin.x;
+  float samples = steep ? hairline.bounds.size.height : hairline.bounds.size.width;
+  float along = float(vertex_id & 1u) * samples;
+  float side = (vertex_id & 2u) != 0u ? HAIRLINE_REACH : -HAIRLINE_REACH;
+  float across = hairline.middle + (along - 0.5) * hairline.slope + side;
+  float2 position = float2(first + along, across);
+
+  return HairlineFragmentInput{
+      to_device_position_impl(steep ? position.yx : position, viewport_size),
+      hsla_to_rgba(hairline.color),
+      hairline_id};
+}
+
+fragment float4 hairline_fragment(HairlineFragmentInput input [[stage_in]],
+                                  constant Hairline *hairlines
+                                  [[buffer(HairlineInputIndex_Hairlines)]]) {
+  Hairline hairline = hairlines[input.hairline_id];
+  Bounds_ScaledPixels mask = hairline.content_mask.bounds;
+  float2 position = input.position.xy;
+  float2 mask_origin = float2(mask.origin.x, mask.origin.y);
+  float2 mask_corner = mask_origin + float2(mask.size.width, mask.size.height);
+  if (any(position < mask_origin) || any(position >= mask_corner)) {
+    return float4(0.);
+  }
+
+  bool steep = hairline.steep != 0u;
+  float2 pixel = steep ? position.yx : position;
+  float first = steep ? hairline.bounds.origin.y : hairline.bounds.origin.x;
+  float sample_start = floor(pixel.x);
+  float middle = hairline.middle + (sample_start - first) * hairline.slope;
+  float span = min(sample_start + 1., hairline.end) - max(sample_start, hairline.start);
+  float coverage = saturate(span) * saturate(1. - abs(pixel.y - middle));
+  return input.color * float4(1., 1., 1., coverage);
+}
+
 struct UnderlineFragmentInput {
   float4 position [[position]];
   float4 color [[flat]];

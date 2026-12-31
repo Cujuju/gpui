@@ -2,8 +2,10 @@
 #![cfg_attr(windows, allow(dead_code))]
 
 mod bounds_tree;
+mod hairline;
 
 use bounds_tree::BoundsTree;
+pub use hairline::Hairline;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -91,6 +93,7 @@ pub struct Scene {
     pub shadows: Vec<Shadow>,
     pub quads: Vec<Quad>,
     pub paths: Vec<PaintedPath>,
+    pub hairlines: Vec<Hairline>,
     pub underlines: Vec<Underline>,
     pub monochrome_sprites: Vec<MonochromeSprite>,
     pub subpixel_sprites: Vec<SubpixelSprite>,
@@ -113,6 +116,7 @@ impl Scene {
         self.paths.clear();
         self.shadows.clear();
         self.quads.clear();
+        self.hairlines.clear();
         self.underlines.clear();
         self.monochrome_sprites.clear();
         self.subpixel_sprites.clear();
@@ -154,6 +158,7 @@ impl Scene {
         self.shadows.len()
             + self.quads.len()
             + self.paths.len()
+            + self.hairlines.len()
             + self.underlines.len()
             + self.monochrome_sprites.len()
             + self.subpixel_sprites.len()
@@ -297,6 +302,7 @@ impl Scene {
                 path.order = order;
                 self.paths.push(path);
             }
+            Primitive::Hairline(hairline) => self.hairlines.push(Hairline { order, ..*hairline }),
             Primitive::Underline(underline) => self.underlines.push(Underline {
                 order,
                 ..*underline
@@ -393,6 +399,7 @@ impl Scene {
         sort_in_place(&mut self.shadows, keys, |shadow| (shadow.order, 0));
         sort_in_place(&mut self.quads, keys, |quad| (quad.order, 0));
         self.paths.sort_by_key(|path| path.order);
+        sort_in_place(&mut self.hairlines, keys, |hairline| (hairline.order, 0));
         sort_in_place(&mut self.underlines, keys, |underline| (underline.order, 0));
         sort_in_place(&mut self.monochrome_sprites, keys, |sprite| {
             (sprite.order, sprite.tile.texture_id.index)
@@ -454,6 +461,8 @@ impl Scene {
             quads_iter: self.quads.iter().peekable(),
             paths_start: 0,
             paths_iter: self.paths.iter().peekable(),
+            hairlines_start: 0,
+            hairlines_iter: self.hairlines.iter().peekable(),
             underlines_start: 0,
             underlines_iter: self.underlines.iter().peekable(),
             monochrome_sprites_start: 0,
@@ -534,6 +543,7 @@ enum PrimitiveKind {
     #[default]
     Quad,
     Path,
+    Hairline,
     Underline,
     MonochromeSprite,
     SubpixelSprite,
@@ -557,6 +567,7 @@ impl PrimitiveKind {
             kind @ (Self::Shadow
             | Self::Quad
             | Self::Path
+            | Self::Hairline
             | Self::Underline
             | Self::Surface
             | Self::NativeView) => kind,
@@ -662,6 +673,7 @@ pub enum Primitive {
     Shadow(Shadow),
     Quad(Quad),
     Path(PaintedPath),
+    Hairline(Hairline),
     Underline(Underline),
     MonochromeSprite(MonochromeSprite),
     SubpixelSprite(SubpixelSprite),
@@ -677,6 +689,7 @@ impl Primitive {
             Primitive::Shadow(_) => PrimitiveKind::Shadow,
             Primitive::Quad(_) => PrimitiveKind::Quad,
             Primitive::Path(_) => PrimitiveKind::Path,
+            Primitive::Hairline(_) => PrimitiveKind::Hairline,
             Primitive::Underline(_) => PrimitiveKind::Underline,
             Primitive::MonochromeSprite(_) => PrimitiveKind::MonochromeSprite,
             Primitive::SubpixelSprite(_) => PrimitiveKind::SubpixelSprite,
@@ -691,6 +704,7 @@ impl Primitive {
             Primitive::Shadow(shadow) => &shadow.bounds,
             Primitive::Quad(quad) => &quad.bounds,
             Primitive::Path(path) => &path.bounds,
+            Primitive::Hairline(hairline) => &hairline.bounds,
             Primitive::Underline(underline) => &underline.bounds,
             Primitive::MonochromeSprite(sprite) => &sprite.bounds,
             Primitive::SubpixelSprite(sprite) => &sprite.bounds,
@@ -707,6 +721,7 @@ impl Primitive {
             Primitive::Shadow(_)
             | Primitive::Quad(_)
             | Primitive::Path(_)
+            | Primitive::Hairline(_)
             | Primitive::Underline(_)
             | Primitive::PolychromeSprite(_)
             | Primitive::Surface(_)
@@ -725,6 +740,7 @@ impl Primitive {
             Primitive::Shadow(shadow) => &shadow.content_mask,
             Primitive::Quad(quad) => &quad.content_mask,
             Primitive::Path(path) => &path.paint.content_mask,
+            Primitive::Hairline(hairline) => &hairline.content_mask,
             Primitive::Underline(underline) => &underline.content_mask,
             Primitive::MonochromeSprite(sprite) => &sprite.content_mask,
             Primitive::SubpixelSprite(sprite) => &sprite.content_mask,
@@ -749,6 +765,8 @@ struct BatchIterator<'a> {
     quads_iter: Peekable<slice::Iter<'a, Quad>>,
     paths_start: usize,
     paths_iter: Peekable<slice::Iter<'a, PaintedPath>>,
+    hairlines_start: usize,
+    hairlines_iter: Peekable<slice::Iter<'a, Hairline>>,
     underlines_start: usize,
     underlines_iter: Peekable<slice::Iter<'a, Underline>>,
     monochrome_sprites_start: usize,
@@ -776,6 +794,10 @@ impl<'a> Iterator for BatchIterator<'a> {
             (
                 self.paths_iter.peek().map(|path| path.order),
                 PrimitiveKind::Path,
+            ),
+            (
+                self.hairlines_iter.peek().map(|hairline| hairline.order),
+                PrimitiveKind::Hairline,
             ),
             (
                 self.underlines_iter.peek().map(|u| u.order),
@@ -856,6 +878,20 @@ impl<'a> Iterator for BatchIterator<'a> {
                 }
                 self.paths_start = paths_end;
                 Some(PrimitiveBatch::Paths(paths_start..paths_end))
+            }
+            PrimitiveKind::Hairline => {
+                let hairlines_start = self.hairlines_start;
+                let mut hairlines_end = hairlines_start + 1;
+                self.hairlines_iter.next();
+                while self
+                    .hairlines_iter
+                    .next_if(|hairline| (hairline.order, batch_kind) < max_order_and_kind)
+                    .is_some()
+                {
+                    hairlines_end += 1;
+                }
+                self.hairlines_start = hairlines_end;
+                Some(PrimitiveBatch::Hairlines(hairlines_start..hairlines_end))
             }
             PrimitiveKind::Underline => {
                 let underlines_start = self.underlines_start;
@@ -981,6 +1017,7 @@ pub enum PrimitiveBatch {
     Shadows(Range<usize>),
     Quads(Range<usize>),
     Paths(Range<usize>),
+    Hairlines(Range<usize>),
     Underlines(Range<usize>),
     MonochromeSprites {
         texture_id: AtlasTextureId,
@@ -1006,6 +1043,7 @@ impl PrimitiveBatch {
             Self::Shadows(range) => format!("shadows ({})", range.len()),
             Self::Quads(range) => format!("quads ({})", range.len()),
             Self::Paths(range) => format!("paths ({})", range.len()),
+            Self::Hairlines(range) => format!("hairlines ({})", range.len()),
             Self::Underlines(range) => format!("underlines ({})", range.len()),
             Self::MonochromeSprites { texture_id, range } => {
                 format!(
@@ -1377,7 +1415,7 @@ impl From<PaintedPath> for Primitive {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{point, size};
+    use crate::{PathBuilder, point, px, size};
 
     fn square(x: f32) -> Bounds<ScaledPixels> {
         Bounds {
@@ -1438,6 +1476,32 @@ mod tests {
                 .collect(),
             scene.native_views.iter().map(|view| view.order).collect(),
         ]
+    }
+
+    #[test]
+    fn hairlines_are_drawn_between_the_paths_and_underlines_of_their_layer() {
+        let mut path = PathBuilder::fill();
+        path.add_polygon(
+            &[(0., 0.), (10., 0.), (10., 10.)].map(|(x, y)| point(px(x), px(y))),
+            true,
+        );
+        let path = path.build().unwrap();
+        let mask = ContentMask {
+            bounds: Bounds::new(point(px(0.), px(0.)), size(px(10.), px(10.))),
+        };
+        let ends = [square(0.).origin, square(0.).bottom_right()];
+        let hairline = Hairline::new(ends, mask.scale(1.), Hsla::default()).unwrap();
+
+        let mut scene = Scene::default();
+        scene.push_layer();
+        scene.insert_primitive(underline(0.));
+        scene.insert_primitive(hairline);
+        scene.insert_primitive(PaintedPath::new(path, 1., mask, Background::default()));
+        scene.pop_layer();
+        assert_eq!(
+            batch_labels(&mut scene),
+            ["paths (1)", "hairlines (1)", "underlines (1)"]
+        );
     }
 
     #[test]

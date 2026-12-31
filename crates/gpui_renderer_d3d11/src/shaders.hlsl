@@ -1165,6 +1165,72 @@ float4 path_tile_fragment(PathTileFragmentInput input): SV_Target {
 
 /*
 **
+**              Hairlines
+**
+*/
+
+struct Hairline {
+    uint order;
+    uint steep;
+    Bounds bounds;
+    Bounds content_mask;
+    Hsla color;
+    float start;
+    float end;
+    float middle;
+    float slope;
+};
+
+struct HairlineFragmentInput {
+    nointerpolation uint hairline_id: TEXCOORD0;
+    float4 position: SV_Position;
+    nointerpolation float4 color: COLOR;
+};
+
+StructuredBuffer<Hairline> hairlines: register(t1);
+
+// Covers each pixel center less than a pixel from the line, with room for vertex rounding.
+static const float HAIRLINE_REACH = 1.0 + 1.0 / 16.0;
+
+HairlineFragmentInput hairline_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_InstanceID) {
+    uint hairline_id = batch_start_index + instance_id;
+    Hairline hairline = hairlines[hairline_id];
+    bool steep = hairline.steep != 0u;
+
+    float first = steep ? hairline.bounds.origin.y : hairline.bounds.origin.x;
+    float samples = steep ? hairline.bounds.size.y : hairline.bounds.size.x;
+    float along = float(vertex_id & 1u) * samples;
+    float side = (vertex_id & 2u) != 0u ? HAIRLINE_REACH : -HAIRLINE_REACH;
+    float across = hairline.middle + (along - 0.5) * hairline.slope + side;
+    float2 position = float2(first + along, across);
+
+    HairlineFragmentInput output;
+    output.position = to_device_position_impl(steep ? position.yx : position);
+    output.color = hsla_to_rgba(hairline.color);
+    output.hairline_id = hairline_id;
+    return output;
+}
+
+float4 hairline_fragment(HairlineFragmentInput input): SV_Target {
+    Hairline hairline = hairlines[input.hairline_id];
+    float2 position = input.position.xy;
+    float2 mask_corner = hairline.content_mask.origin + hairline.content_mask.size;
+    if (any(position < hairline.content_mask.origin) || any(position >= mask_corner)) {
+        return 0.0;
+    }
+
+    bool steep = hairline.steep != 0u;
+    float2 pixel = steep ? position.yx : position;
+    float first = steep ? hairline.bounds.origin.y : hairline.bounds.origin.x;
+    float sample_start = floor(pixel.x);
+    float middle = hairline.middle + (sample_start - first) * hairline.slope;
+    float span = min(sample_start + 1.0, hairline.end) - max(sample_start, hairline.start);
+    float coverage = saturate(span) * saturate(1.0 - abs(pixel.y - middle));
+    return input.color * float4(1.0, 1.0, 1.0, coverage);
+}
+
+/*
+**
 **              Underlines
 **
 */

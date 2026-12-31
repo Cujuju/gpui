@@ -8,6 +8,7 @@
 @group(1) @binding(0) var<storage, read> b_quads: array<Quad>;
 @group(1) @binding(0) var<storage, read> b_shadows: array<Shadow>;
 @group(1) @binding(0) var<storage, read> b_underlines: array<Underline>;
+@group(1) @binding(0) var<storage, read> b_hairlines: array<Hairline>;
 @group(1) @binding(0) var<storage, read> b_mono_sprites: array<MonochromeSprite>;
 @group(1) @binding(0) var<storage, read> b_poly_sprites: array<PolychromeSprite>;
 
@@ -33,6 +34,10 @@ fn load_path_curve(index: u32) -> PathCurve {
 
 fn load_path_paint(index: u32) -> PathPaint {
     return b_path_paints[index];
+}
+
+fn load_hairline(instance_id: u32) -> Hairline {
+    return b_hairlines[instance_id];
 }
 
 fn load_underline(instance_id: u32) -> Underline {
