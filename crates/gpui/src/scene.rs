@@ -16,7 +16,7 @@ use crate::{
 };
 use smallvec::SmallVec;
 use std::{
-    borrow::Cow, collections::VecDeque, fmt::Debug, iter::Peekable, ops::Range, rc::Rc, slice,
+    borrow::Cow, collections::VecDeque, fmt::Debug, iter::Peekable, ops::Range, slice, sync::Arc,
     time::Duration,
 };
 
@@ -1353,7 +1353,7 @@ pub struct PathPaint {
 pub struct PaintedPath {
     order: DrawOrder,
     bounds: Bounds<ScaledPixels>,
-    tiles: Rc<PathTiles>,
+    tiles: Arc<PathTiles>,
     paint: PathPaint,
 }
 
@@ -1367,8 +1367,7 @@ impl PaintedPath {
         color: Background,
     ) -> Self {
         let content_mask = content_mask.scale(scale_factor);
-        let mut tiles = path.bin(scale_factor);
-        tiles.retain_visible(content_mask.bounds);
+        let tiles = path.bin(scale_factor);
         let paint = PathPaint {
             bounds: tiles.bounds(),
             content_mask,
@@ -1378,14 +1377,14 @@ impl PaintedPath {
         };
         Self {
             order: 0,
-            bounds: tiles.painted_bounds(),
-            tiles: Rc::new(tiles),
+            bounds: tiles.painted_bounds(content_mask.bounds),
+            tiles,
             paint,
         }
     }
 
     pub fn tile_count(&self) -> usize {
-        self.tiles.tiles().len()
+        self.tiles.visible(self.paint.content_mask.bounds).count()
     }
 
     pub fn append_to(
@@ -1398,11 +1397,15 @@ impl PaintedPath {
         let curve_start = curves.len() as u32;
         paints.push(self.paint);
         curves.extend_from_slice(self.tiles.curves());
-        tiles.extend(self.tiles.tiles().iter().map(|tile| PathTile {
-            paint: paint_index,
-            curve_start: curve_start + tile.curve_start,
-            ..*tile
-        }));
+        tiles.extend(
+            self.tiles
+                .visible(self.paint.content_mask.bounds)
+                .map(|tile| PathTile {
+                    paint: paint_index,
+                    curve_start: curve_start + tile.curve_start,
+                    ..*tile
+                }),
+        );
     }
 }
 

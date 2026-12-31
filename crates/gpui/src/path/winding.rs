@@ -77,33 +77,36 @@ impl PathTiles {
         self.bounds
     }
 
-    pub(crate) fn painted_bounds(&self) -> Bounds<ScaledPixels> {
-        if self.tiles.is_empty() {
+    pub(crate) fn painted_bounds(&self, mask: Bounds<ScaledPixels>) -> Bounds<ScaledPixels> {
+        if self.visible(mask).next().is_none() {
             return self.bounds;
         }
         self.bounds.dilate(ScaledPixels(MARGIN))
-    }
-
-    pub(crate) fn tiles(&self) -> &[PathTile] {
-        &self.tiles
     }
 
     pub(crate) fn curves(&self) -> &[PathCurve] {
         &self.curves
     }
 
-    /// Drops the tiles that lie entirely outside `mask`.
-    pub(crate) fn retain_visible(&mut self, mask: Bounds<ScaledPixels>) {
-        self.tiles.retain(|tile| {
+    /// A mask belongs to the paint, never to the shared geometry.
+    pub(crate) fn visible(&self, mask: Bounds<ScaledPixels>) -> impl Iterator<Item = &PathTile> {
+        self.tiles.iter().filter(move |tile| {
             tile.top_left.x < mask.right().0
                 && tile.top_left.y < mask.bottom().0
                 && tile.bottom_right.x > mask.origin.x.0
                 && tile.bottom_right.y > mask.origin.y.0
-        });
+        })
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static BINS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(super) fn bin(curves: &[PathCurve], even_odd: bool, scale: f32) -> PathTiles {
+    #[cfg(test)]
+    BINS.set(BINS.get() + 1);
     debug_assert!(scale > 0.0 && scale.is_finite(), "invalid scale {scale}");
     if curves.is_empty() {
         return PathTiles::default();
@@ -701,12 +704,47 @@ mod tests {
     };
     use gpui_util::collections::FxHashMap;
 
+    #[test]
+    fn path_clones_share_only_the_last_scale_and_clip_each_paint() {
+        fn send_sync<T: Send + Sync>() {}
+        send_sync::<Path>();
+
+        let fresh = || square(0., 0., 800., 600.);
+        let paint = |path: Path, scale, x| {
+            let mask = ContentMask {
+                bounds: Bounds::new(point(px(x), px(0.)), size(px(80.), px(240.))),
+            };
+            let painted = PaintedPath::new(path, scale, mask, black().into());
+            let (mut paints, mut curves, mut tiles) = (vec![], vec![], vec![]);
+            painted.append_to(&mut paints, &mut curves, &mut tiles);
+            assert_eq!(painted.tile_count(), tiles.len());
+            (paints, curves, tiles)
+        };
+        let left = paint(fresh(), 1., 0.);
+        let right = paint(fresh(), 1., 720.);
+        let scaled = paint(fresh(), 1.5, 720.);
+        assert_ne!(left.2, right.2);
+        assert_ne!(right.2, scaled.2);
+
+        let path = fresh();
+        let clone = path.clone();
+        let before = BINS.get();
+        assert_eq!(paint(path.clone(), 1., 0.), left);
+        assert_eq!(paint(clone.clone(), 1., 0.), left);
+        assert_eq!(paint(path.clone(), 1., 720.), right);
+        assert_eq!(BINS.get() - before, 1);
+        assert_eq!(paint(clone, 1.5, 720.), scaled);
+        assert_eq!(BINS.get() - before, 2);
+        assert_eq!(paint(path, 1., 0.), left);
+        assert_eq!(BINS.get() - before, 3);
+    }
+
     /// A rectangle spanning many cells is four edge strips, four corners and
     /// one interior, however many cells it covers.
     #[test]
     fn rectangle_is_nine_tiles() {
         let path = square(100., 40., 900., 600.);
-        assert_eq!(path.bin(1.25).tiles().len(), 9);
+        assert_eq!(path.bin(1.25).tiles.len(), 9);
     }
 
     /// A path far larger than the window is binned coarsely, and painting it
@@ -714,7 +752,7 @@ mod tests {
     #[test]
     fn huge_path_paints_only_visible_tiles() {
         let path = square(-20000., -20000., 20000., 20000.);
-        let tile_count = path.bin(1.5).tiles().len();
+        let tile_count = path.bin(1.5).tiles.len();
         assert!(tile_count < 10_000, "{tile_count} tiles");
 
         let mask = Bounds {
@@ -738,11 +776,11 @@ mod tests {
     fn overflowing_paths_are_skipped() {
         let radius = f32::MAX / 4.0;
         let path = square(-radius, -radius, radius, radius);
-        assert!(!path.bin(1.0).tiles().is_empty());
-        assert!(path.bin(4.0).tiles().is_empty());
+        assert!(!path.bin(1.0).tiles.is_empty());
+        assert!(path.bin(4.0).tiles.is_empty());
         let radius = f32::MAX * 0.75;
         let path = square(-radius, -radius, radius, radius);
-        assert!(path.bin(1.0).tiles().is_empty());
+        assert!(path.bin(1.0).tiles.is_empty());
     }
 
     /// A non-finite point fails the whole path. Dropping only its segments

@@ -10,6 +10,7 @@ use lyon_path::traits::SvgPathBuilder;
 use lyon_path::{ArcFlags, Event, FillRule, LineCap, LineJoin, Polygon};
 
 use crate::{Pixels, Point, point, px};
+use parking_lot::Mutex;
 use std::sync::Arc;
 
 /// Style of the PathBuilder
@@ -412,28 +413,40 @@ pub struct PathTile {
 
 /// A filled path, ready to paint. Build one with [`PathBuilder`].
 #[derive(Clone, Debug)]
-pub struct Path {
+pub struct Path(Arc<PathData>);
+
+#[derive(Debug)]
+struct PathData {
     /// Closed contours of monotone curves, in logical pixels.
-    curves: Arc<[PathCurve]>,
+    curves: Vec<PathCurve>,
+    tiles: Mutex<Option<(f32, Arc<PathTiles>)>>,
     even_odd: bool,
 }
 
 impl Path {
     fn from_curves(curves: Vec<PathCurve>, fill_rule: FillRule) -> Self {
-        Self {
-            curves: curves.into(),
+        Self(Arc::new(PathData {
+            curves,
+            tiles: Mutex::default(),
             even_odd: matches!(fill_rule, FillRule::EvenOdd),
-        }
+        }))
     }
 
     pub(crate) fn even_odd(&self) -> bool {
-        self.even_odd
+        self.0.even_odd
     }
 
-    /// Bin the curves into tiles in device pixels, for painting at the given
-    /// display scale.
-    pub(crate) fn bin(&self, scale: f32) -> PathTiles {
-        winding::bin(&self.curves, self.even_odd, scale)
+    /// Clones share one scale. Earlier paints own their tiles across scale changes.
+    pub(crate) fn bin(&self, scale: f32) -> Arc<PathTiles> {
+        let mut last = self.0.tiles.lock();
+        if let Some((cached_scale, tiles)) = last.as_ref()
+            && *cached_scale == scale
+        {
+            return tiles.clone();
+        }
+        let tiles = Arc::new(winding::bin(&self.0.curves, self.0.even_odd, scale));
+        *last = Some((scale, tiles.clone()));
+        tiles
     }
 }
 
