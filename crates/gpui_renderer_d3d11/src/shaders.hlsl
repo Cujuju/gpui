@@ -1025,6 +1025,10 @@ StructuredBuffer<PathTile> path_tiles: register(t1);
 StructuredBuffer<PathCurve> path_curves: register(t2);
 StructuredBuffer<PathPaint> path_paints: register(t3);
 
+// The largest horizontal run of a chord inside one pixel row that counts as upright. Its middle then
+// stands for the whole chord, which is wrong by at most an eighth of this.
+static const float UPRIGHT_RUN = 1.0 / 64.0;
+
 struct PathTileFragmentInput {
     float4 position: SV_Position;
     nointerpolation uint tile_id: TEXCOORD0;
@@ -1056,69 +1060,70 @@ PathTileFragmentInput path_tile_vertex(uint vertex_id: SV_VertexID, uint tile_id
     return output;
 }
 
-// Solves a*t^2 + b*t + c = 0 for the root in [0, 1] on a monotone piece.
-float monotone_quadratic_root(float a, float b, float c, float direction) {
-    float discriminant = max(b * b - 4.0 * a * c, 0.0);
-    float denominator = b + direction * sqrt(discriminant);
-    if (denominator == 0.0) {
-        return 0.0;
-    }
-    return saturate(-2.0 * c / denominator);
+// A pixel's coverage is its winding averaged over its area: each curve adds the area to its right,
+// times its direction. The absolute sum, capped at 1, is the nonzero rule wherever the path does not
+// overlap itself. In a partly covered pixel, overlapping parts count twice and opposite ones cancel.
+
+// Where on a curve, which never goes up, it reaches the height y.
+float curve_time_at(PathCurve curve, float y) {
+    float c = curve.p0.y - y;
+    float discriminant = max(curve.b.y * curve.b.y - 4.0 * curve.a.y * c, 0.0);
+    float denominator = curve.b.y + sqrt(discriminant);
+    return denominator > 0.0 ? saturate(-2.0 * c / denominator) : 0.0;
 }
 
-// Coverage estimate adapted from https://github.com/EricLengyel/Slug/blob/be3c13eb7d63f9e8aa5c583e42d92c374cb91d98/SlugPixelShader.hlsl
-// Copyright (c) 2017 Eric Lengyel.
-// Licensed under the MIT license.
+// The integral of saturate(x) from 0 to x.
+float saturate_integral(float x) {
+    float inside = saturate(x);
+    return 0.5 * inside * inside + max(x - 1.0, 0.0);
+}
 
-// Accumulates the curve's winding along the pixel's leftward and upward rays. Like Slug, a crossing
-// within half a pixel of the center counts fractionally.
-void add_curve_winding(PathCurve curve, float2 center, inout float2 winding, inout float2 weight) {
-    float min_x = min(curve.p0.x, curve.p1.x);
-    float max_x = max(curve.p0.x, curve.p1.x);
-
+// The area of the pixel to the right of the part of the curve that crosses its rows.
+float area_right_of_curve(PathCurve curve, float2 pixel) {
+    float top = clamp(pixel.y, curve.p0.y, curve.p1.y);
+    float bottom = clamp(pixel.y + 1.0, curve.p0.y, curve.p1.y);
+    float height = bottom - top;
     [branch]
-    if (curve.p0.y <= center.y && center.y < curve.p1.y) {
-        [branch]
-        if (max_x <= center.x - 0.5) {
-            winding.x += curve.sign;
-        } else {
-            float t = monotone_quadratic_root(curve.a.y, curve.b.y, curve.p0.y - center.y, 1.0);
-            float x = (curve.a.x * t + curve.b.x) * t + curve.p0.x;
-            float distance = center.x - x;
-            winding.x += curve.sign * saturate(distance + 0.5);
-            weight.x = max(weight.x, saturate(1.0 - 2.0 * abs(distance)));
-        }
+    if (height <= 0.0 || max(curve.p0.x, curve.p1.x) <= pixel.x) {
+        return height;
     }
 
-    [branch]
-    if (min_x <= center.x && center.x < max_x) {
-        float direction = curve.p1.x > curve.p0.x ? 1.0 : -1.0;
-        [branch]
-        if (curve.p1.y <= center.y - 0.5) {
-            winding.y -= curve.sign * direction;
-        } else if (curve.p0.y < center.y + 0.5) {
-            float t = monotone_quadratic_root(curve.a.x, curve.b.x, curve.p0.x - center.x, direction);
-            float y = (curve.a.y * t + curve.b.y) * t + curve.p0.y;
-            float distance = center.y - y;
-            winding.y -= curve.sign * direction * saturate(distance + 0.5);
-            weight.y = max(weight.y, saturate(1.0 - 2.0 * abs(distance)));
-        }
-    }
+    float start_time = curve_time_at(curve, top);
+    float end_time = curve_time_at(curve, bottom);
+    // Distances from the ends of the chord to the pixel's right edge.
+    float right = pixel.x + 1.0 - curve.p0.x;
+    float start = right - (curve.a.x * start_time + curve.b.x) * start_time;
+    float end = right - (curve.a.x * end_time + curve.b.x) * end_time;
+
+    // The mean over the chord of its distance to the right edge, cut to the pixel, and the share of
+    // the bulge inside the pixel. An upright chord would divide by almost zero, so it uses its middle.
+    float run = end - start;
+    float middle = 0.5 * (start + end);
+    bool upright = abs(run) <= UPRIGHT_RUN;
+    float divisor = upright ? 1.0 : run;
+    float mean = upright
+        ? saturate(middle)
+        : (saturate_integral(end) - saturate_integral(start)) / divisor;
+    float inside = upright
+        ? float(middle > 0.0 && middle < 1.0)
+        : abs(smoothstep(0.0, 1.0, (1.0 - start) / divisor) - smoothstep(0.0, 1.0, -start / divisor));
+
+    // The area between a quadratic curve and its chord is a cubic of the time between its ends. It is
+    // spread over the chord as a parabola, whose integral is smoothstep.
+    float time = end_time - start_time;
+    float bulge = (curve.a.x * curve.b.y - curve.a.y * curve.b.x) * time * time * time / 6.0;
+    return height * mean + bulge * inside;
 }
 
 // The backdrop gives the unlisted curves' winding along a leftward ray from the tile's reference
-// corner. We need it at the current pixel, along both leftward and upward rays. Because paths are
-// closed, chains of unlisted curves can only begin or end where a listed curve does. So, we can
-// compute the winding at the current pixel by correcting the backdrop for each listed endpoint
-// between its ray and the pixel.
-void correct_for_endpoint(float2 endpoint, float step, float2 reference, float2 center,
-                          inout float2 winding) {
-    if (endpoint.x <= reference.x) {
-        winding.x -= step * (float(endpoint.y <= center.y) - float(endpoint.y <= reference.y));
+// corner. We need its average over the pixel's height instead. Because paths are closed, chains of
+// unlisted curves can only begin or end where a listed curve does. So, we can correct the backdrop
+// for each listed endpoint left of the tile.
+float backdrop_correction(float2 endpoint, float step, float2 reference, float2 pixel) {
+    if (endpoint.x > reference.x) {
+        return 0.0;
     }
-    if (endpoint.y <= reference.y && endpoint.x <= center.x) {
-        winding.y += step;
-    }
+    return step * (float(endpoint.y <= reference.y) - saturate(pixel.y + 1.0 - endpoint.y));
 }
 
 float4 path_tile_fragment(PathTileFragmentInput input): SV_Target {
@@ -1130,29 +1135,21 @@ float4 path_tile_fragment(PathTileFragmentInput input): SV_Target {
     PathTile tile = path_tiles[input.tile_id];
     PathPaint paint = path_paints[tile.paint];
 
-    float2 winding = float(tile.backdrop);
-    float2 weight = float2(0.0, 0.0);
+    float2 pixel = center - 0.5;
+    float winding = float(tile.backdrop);
     [loop]
     for (uint i = 0u; i < tile.curve_count; i++) {
         PathCurve curve = path_curves[tile.curve_start + i];
-        if (min(curve.p0.x, curve.p1.x) >= center.x + 0.5) {
-            break;
-        }
-        if (curve.p0.y < center.y + 0.5) {
-            add_curve_winding(curve, center, winding, weight);
-            correct_for_endpoint(curve.p0, curve.sign, tile.reference, center, winding);
-            correct_for_endpoint(curve.p1, -curve.sign, tile.reference, center, winding);
+        [branch]
+        if (min(curve.p0.x, curve.p1.x) < pixel.x + 1.0 && curve.p0.y < pixel.y + 1.0) {
+            winding += curve.sign * area_right_of_curve(curve, pixel);
+            winding += backdrop_correction(curve.p0, curve.sign, tile.reference, pixel);
+            winding += backdrop_correction(curve.p1, -curve.sign, tile.reference, pixel);
         }
     }
-
-    // Weight the winding computed by each ray by its nearest crossing's distance from the pixel center,
-    // using Slug's technique.
-    float coverage = max(
-        abs(dot(winding, weight)) / max(weight.x + weight.y, 1.0 / 65536.0),
-        min(abs(winding.x), abs(winding.y)));
-    coverage = paint.even_odd != 0u
-        ? 1.0 - abs(1.0 - frac(coverage * 0.5) * 2.0)
-        : saturate(coverage);
+    float coverage = paint.even_odd != 0u
+        ? 1.0 - abs(1.0 - frac(winding * 0.5) * 2.0)
+        : saturate(abs(winding));
 
     if (coverage == 0.0) {
         return float4(0.0, 0.0, 0.0, 0.0);

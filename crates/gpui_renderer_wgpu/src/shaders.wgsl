@@ -1235,66 +1235,74 @@ fn vs_path_tile(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) 
     return out;
 }
 
-// Solves a*t^2 + b*t + c = 0 for the root in [0, 1] on a monotone piece.
-fn monotone_quadratic_root(a: f32, b: f32, c: f32, direction: f32) -> f32 {
-    let discriminant = max(b * b - 4.0 * a * c, 0.0);
-    let denominator = b + direction * sqrt(discriminant);
-    if (denominator == 0.0) {
+// The largest horizontal run of a chord inside one pixel row that counts as upright. Its middle then
+// stands for the whole chord, which is wrong by at most an eighth of this.
+const UPRIGHT_RUN: f32 = 1.0 / 64.0;
+
+// A pixel's coverage is its winding averaged over its area: each curve adds the area to its right,
+// times its direction. The absolute sum, capped at 1, is the nonzero rule wherever the path does not
+// overlap itself. In a partly covered pixel, overlapping parts count twice and opposite ones cancel.
+
+// Where on a curve, which never goes up, it reaches the height y.
+fn curve_time_at(curve: PathCurve, y: f32) -> f32 {
+    let c = curve.p0.y - y;
+    let discriminant = max(curve.b.y * curve.b.y - 4.0 * curve.a.y * c, 0.0);
+    let denominator = curve.b.y + sqrt(discriminant);
+    if (denominator <= 0.0) {
         return 0.0;
     }
     return saturate(-2.0 * c / denominator);
 }
 
-// Coverage estimate adapted from https://github.com/EricLengyel/Slug/blob/be3c13eb7d63f9e8aa5c583e42d92c374cb91d98/SlugPixelShader.hlsl
-// Copyright (c) 2017 Eric Lengyel.
-// Licensed under the MIT license.
+// The integral of saturate(x) from 0 to x.
+fn saturate_integral(x: f32) -> f32 {
+    let inside = saturate(x);
+    return 0.5 * inside * inside + max(x - 1.0, 0.0);
+}
 
-// Accumulates the curve's winding along the pixel's leftward and upward rays. Like Slug, a crossing
-// within half a pixel of the center counts fractionally.
-fn add_curve_winding(curve: PathCurve, center: vec2<f32>, winding: ptr<function, vec2<f32>>,
-    weight: ptr<function, vec2<f32>>) {
-    let min_x = min(curve.p0.x, curve.p1.x);
-    let max_x = max(curve.p0.x, curve.p1.x);
-
-    if (curve.p0.y <= center.y && center.y < curve.p1.y) {
-        if (max_x <= center.x - 0.5) {
-            (*winding).x += curve.sign;
-        } else {
-            let t = monotone_quadratic_root(curve.a.y, curve.b.y, curve.p0.y - center.y, 1.0);
-            let x = (curve.a.x * t + curve.b.x) * t + curve.p0.x;
-            let distance = center.x - x;
-            (*winding).x += curve.sign * saturate(distance + 0.5);
-            (*weight).x = max((*weight).x, saturate(1.0 - 2.0 * abs(distance)));
-        }
+// The area of the pixel to the right of the part of the curve that crosses its rows.
+fn area_right_of_curve(curve: PathCurve, pixel: vec2<f32>) -> f32 {
+    let top = clamp(pixel.y, curve.p0.y, curve.p1.y);
+    let bottom = clamp(pixel.y + 1.0, curve.p0.y, curve.p1.y);
+    let height = bottom - top;
+    if (height <= 0.0 || max(curve.p0.x, curve.p1.x) <= pixel.x) {
+        return height;
     }
 
-    if (min_x <= center.x && center.x < max_x) {
-        let direction = select(-1.0, 1.0, curve.p1.x > curve.p0.x);
-        if (curve.p1.y <= center.y - 0.5) {
-            (*winding).y -= curve.sign * direction;
-        } else if (curve.p0.y < center.y + 0.5) {
-            let t = monotone_quadratic_root(curve.a.x, curve.b.x, curve.p0.x - center.x, direction);
-            let y = (curve.a.y * t + curve.b.y) * t + curve.p0.y;
-            let distance = center.y - y;
-            (*winding).y -= curve.sign * direction * saturate(distance + 0.5);
-            (*weight).y = max((*weight).y, saturate(1.0 - 2.0 * abs(distance)));
-        }
+    let start_time = curve_time_at(curve, top);
+    let end_time = curve_time_at(curve, bottom);
+    // Distances from the ends of the chord to the pixel's right edge.
+    let right = pixel.x + 1.0 - curve.p0.x;
+    let start = right - (curve.a.x * start_time + curve.b.x) * start_time;
+    let end = right - (curve.a.x * end_time + curve.b.x) * end_time;
+
+    // The mean over the chord of its distance to the right edge, cut to the pixel, and the share of
+    // the bulge inside the pixel. An upright chord would divide by almost zero, so it uses its middle.
+    let run = end - start;
+    let middle = 0.5 * (start + end);
+    var mean = saturate(middle);
+    var inside = f32(middle > 0.0 && middle < 1.0);
+    if (abs(run) > UPRIGHT_RUN) {
+        mean = (saturate_integral(end) - saturate_integral(start)) / run;
+        inside = abs(smoothstep(0.0, 1.0, (1.0 - start) / run) - smoothstep(0.0, 1.0, -start / run));
     }
+
+    // The area between a quadratic curve and its chord is a cubic of the time between its ends. It is
+    // spread over the chord as a parabola, whose integral is smoothstep.
+    let time = end_time - start_time;
+    let bulge = (curve.a.x * curve.b.y - curve.a.y * curve.b.x) * time * time * time / 6.0;
+    return height * mean + bulge * inside;
 }
 
 // The backdrop gives the unlisted curves' winding along a leftward ray from the tile's reference
-// corner. We need it at the current pixel, along both leftward and upward rays. Because paths are
-// closed, chains of unlisted curves can only begin or end where a listed curve does. So, we can
-// compute the winding at the current pixel by correcting the backdrop for each listed endpoint
-// between its ray and the pixel.
-fn correct_for_endpoint(endpoint: vec2<f32>, step: f32, reference: vec2<f32>, center: vec2<f32>,
-    winding: ptr<function, vec2<f32>>) {
-    if (endpoint.x <= reference.x) {
-        (*winding).x -= step * (f32(endpoint.y <= center.y) - f32(endpoint.y <= reference.y));
+// corner. We need its average over the pixel's height instead. Because paths are closed, chains of
+// unlisted curves can only begin or end where a listed curve does. So, we can correct the backdrop
+// for each listed endpoint left of the tile.
+fn backdrop_correction(endpoint: vec2<f32>, step: f32, reference: vec2<f32>, pixel: vec2<f32>) -> f32 {
+    if (endpoint.x > reference.x) {
+        return 0.0;
     }
-    if (endpoint.y <= reference.y && endpoint.x <= center.x) {
-        (*winding).y += step;
-    }
+    return step * (f32(endpoint.y <= reference.y) - saturate(pixel.y + 1.0 - endpoint.y));
 }
 
 @fragment
@@ -1307,29 +1315,19 @@ fn fs_path_tile(input: PathTileVarying) -> @location(0) vec4<f32> {
     let tile = load_path_tile(input.tile_id);
     let paint = load_path_paint(tile.paint);
 
-    var winding = vec2<f32>(f32(tile.backdrop));
-    var weight = vec2<f32>(0.0);
+    let pixel = center - 0.5;
+    var winding = f32(tile.backdrop);
     for (var i = 0u; i < tile.curve_count; i++) {
         let curve = load_path_curve(tile.curve_start + i);
-        if (min(curve.p0.x, curve.p1.x) >= center.x + 0.5) {
-            break;
-        }
-        if (curve.p0.y < center.y + 0.5) {
-            add_curve_winding(curve, center, &winding, &weight);
-            correct_for_endpoint(curve.p0, curve.sign, tile.reference, center, &winding);
-            correct_for_endpoint(curve.p1, -curve.sign, tile.reference, center, &winding);
+        if (min(curve.p0.x, curve.p1.x) < pixel.x + 1.0 && curve.p0.y < pixel.y + 1.0) {
+            winding += curve.sign * area_right_of_curve(curve, pixel);
+            winding += backdrop_correction(curve.p0, curve.sign, tile.reference, pixel);
+            winding += backdrop_correction(curve.p1, -curve.sign, tile.reference, pixel);
         }
     }
-
-    // Weight the winding computed by each ray by its nearest crossing's distance from the pixel center,
-    // using Slug's technique.
-    var coverage = max(
-        abs(dot(winding, weight)) / max(weight.x + weight.y, 1.0 / 65536.0),
-        min(abs(winding.x), abs(winding.y)));
+    var coverage = saturate(abs(winding));
     if (paint.even_odd != 0u) {
-        coverage = 1.0 - abs(1.0 - fract(coverage * 0.5) * 2.0);
-    } else {
-        coverage = saturate(coverage);
+        coverage = 1.0 - abs(1.0 - fract(winding * 0.5) * 2.0);
     }
 
     if (coverage == 0.0) {
