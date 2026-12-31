@@ -132,6 +132,7 @@ pub struct MetalRenderer {
     shadows_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     quads_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     opaque_quads_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    hairlines_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     underlines_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     monochrome_sprites_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     polychrome_sprites_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
@@ -311,6 +312,15 @@ impl MetalRenderer {
             MTLPixelFormat::BGRA8Unorm,
             false,
         )?;
+        let hairlines_pipeline_state = build_pipeline_state(
+            &device,
+            &library,
+            "hairlines",
+            "hairline_vertex",
+            "hairline_fragment",
+            MTLPixelFormat::BGRA8Unorm,
+            true,
+        )?;
         let underlines_pipeline_state = build_pipeline_state(
             &device,
             &library,
@@ -390,6 +400,7 @@ impl MetalRenderer {
             shadows_pipeline_state,
             quads_pipeline_state,
             opaque_quads_pipeline_state,
+            hairlines_pipeline_state,
             underlines_pipeline_state,
             monochrome_sprites_pipeline_state,
             polychrome_sprites_pipeline_state,
@@ -550,10 +561,11 @@ impl MetalRenderer {
         )?;
         let instance_bindings = write_instances(scene, &mut writer).with_context(|| {
             format!(
-                "writing instance data: {} paths, {} shadows, {} quads, {} underlines, {} mono, {} poly, {} surfaces",
+                "writing instance data: {} paths, {} shadows, {} quads, {} hairlines, {} underlines, {} mono, {} poly, {} surfaces",
                 scene.paths.len(),
                 scene.shadows.len(),
                 scene.quads.len(),
+                scene.hairlines.len(),
                 scene.underlines.len(),
                 scene.monochrome_sprites.len(),
                 scene.polychrome_sprites.len(),
@@ -810,6 +822,9 @@ impl MetalRenderer {
                         &command_encoder,
                     )
                 }
+                PrimitiveBatch::Hairlines(range) => {
+                    self.draw_hairlines(range, instance_bindings, &command_encoder)
+                }
                 PrimitiveBatch::Underlines(range) => {
                     self.draw_underlines(range, instance_bindings, &command_encoder)
                 }
@@ -1062,6 +1077,40 @@ impl MetalRenderer {
                 4,
                 quads.len(),
                 quads.start,
+            );
+        }
+    }
+
+    fn draw_hairlines(
+        &self,
+        hairlines: Range<usize>,
+        instance_bindings: &InstanceBindings,
+        command_encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
+    ) {
+        if hairlines.is_empty() {
+            return;
+        }
+
+        command_encoder.setRenderPipelineState(&self.hairlines_pipeline_state);
+        // SAFETY: The scene's hairline range matches the uploaded shader layouts and slots.
+        // Metal retains the buffers, and writer.finish publishes their writes.
+        unsafe {
+            command_encoder.setVertexBuffer_offset_atIndex(
+                Some(&instance_bindings.hairlines.buffer),
+                instance_bindings.hairlines.offset,
+                HairlineInputIndex::Hairlines as usize,
+            );
+            command_encoder.setFragmentBuffer_offset_atIndex(
+                Some(&instance_bindings.hairlines.buffer),
+                instance_bindings.hairlines.offset,
+                HairlineInputIndex::Hairlines as usize,
+            );
+            command_encoder.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
+                MTLPrimitiveType::TriangleStrip,
+                0,
+                4,
+                hairlines.len(),
+                hairlines.start,
             );
         }
     }
@@ -1445,6 +1494,7 @@ struct InstanceBindings {
     path_curves: InstanceBinding,
     path_paints: InstanceBinding,
     shadows: InstanceBinding,
+    hairlines: InstanceBinding,
     underlines: InstanceBinding,
     monochrome_sprites: InstanceBinding,
     polychrome_sprites: InstanceBinding,
@@ -1465,6 +1515,7 @@ fn write_instances(scene: &Scene, writer: &mut InstanceBufferWriter) -> Result<I
         path_curves: writer.write(&path_curves)?,
         path_paints: writer.write(&path_paints)?,
         shadows: writer.write(&scene.shadows)?,
+        hairlines: writer.write(&scene.hairlines)?,
         underlines: writer.write(&scene.underlines)?,
         monochrome_sprites: writer.write(&scene.monochrome_sprites)?,
         polychrome_sprites: writer.write(&scene.polychrome_sprites)?,
@@ -1635,6 +1686,11 @@ enum ShadowInputIndex {
 enum QuadInputIndex {
     Quads = 2,
     QuadCount = 3,
+}
+
+#[repr(C)]
+enum HairlineInputIndex {
+    Hairlines = 2,
 }
 
 #[repr(C)]

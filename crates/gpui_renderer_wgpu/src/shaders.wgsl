@@ -1342,6 +1342,71 @@ fn fs_path_tile(input: PathTileVarying) -> @location(0) vec4<f32> {
     return blend_color(color, coverage);
 }
 
+// --- hairlines --- //
+
+struct Hairline {
+    order: u32,
+    steep: u32,
+    bounds: Bounds,
+    content_mask: Bounds,
+    color: Hsla,
+    start: f32,
+    end: f32,
+    middle: f32,
+    slope: f32,
+}
+
+// Covers each pixel center less than a pixel from the line, with room for vertex rounding.
+const HAIRLINE_REACH: f32 = 1.0 + 1.0 / 16.0;
+
+struct HairlineVarying {
+    @builtin(position) position: vec4<f32>,
+    @location(0) @interpolate(flat) color: vec4<f32>,
+    // The top left and bottom right corners.
+    @location(1) @interpolate(flat) content_mask: vec4<f32>,
+    // The start, end, middle and slope.
+    @location(2) @interpolate(flat) line: vec4<f32>,
+    // The first sample, and whether the samples are rows.
+    @location(3) @interpolate(flat) samples: vec2<f32>,
+}
+
+@vertex
+fn vs_hairline(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) instance_id: u32) -> HairlineVarying {
+    let hairline = load_hairline(instance_id);
+    let steep = hairline.steep != 0u;
+    let mask = hairline.content_mask;
+
+    let first = select(hairline.bounds.origin.x, hairline.bounds.origin.y, steep);
+    let samples = select(hairline.bounds.size.x, hairline.bounds.size.y, steep);
+    let along = f32(vertex_id & 1u) * samples;
+    let side = select(-HAIRLINE_REACH, HAIRLINE_REACH, (vertex_id & 2u) != 0u);
+    let across = hairline.middle + (along - 0.5) * hairline.slope + side;
+    let position = vec2<f32>(first + along, across);
+
+    var out = HairlineVarying();
+    out.position = to_device_position_impl(select(position, position.yx, steep));
+    out.color = hsla_to_rgba(hairline.color);
+    out.content_mask = vec4<f32>(mask.origin, mask.origin + mask.size);
+    out.line = vec4<f32>(hairline.start, hairline.end, hairline.middle, hairline.slope);
+    out.samples = vec2<f32>(first, select(0.0, 1.0, steep));
+    return out;
+}
+
+@fragment
+fn fs_hairline(input: HairlineVarying) -> @location(0) vec4<f32> {
+    let position = input.position.xy;
+    if (any(position < input.content_mask.xy) || any(position >= input.content_mask.zw)) {
+        return vec4<f32>(0.0);
+    }
+
+    let pixel = select(position, position.yx, input.samples.y != 0.0);
+    let sample_start = floor(pixel.x);
+    let middle = input.line.z + (sample_start - input.samples.x) * input.line.w;
+    let span = min(sample_start + 1.0, input.line.y) - max(sample_start, input.line.x);
+    let coverage = saturate(span) * saturate(1.0 - abs(pixel.y - middle));
+    return blend_color(input.color, coverage);
+}
+
 // --- underlines --- //
 
 struct Underline {

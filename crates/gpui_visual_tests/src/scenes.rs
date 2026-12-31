@@ -1,5 +1,6 @@
 mod composite;
 mod draw_order;
+mod hairlines;
 mod images;
 mod path_geometry;
 mod primitives;
@@ -60,6 +61,7 @@ pub fn catalog() -> Vec<SceneSpec> {
         primitives::content_masks().with_variants(SHAPES),
         primitives::paths().with_variants(SHAPES),
         path_geometry::path_geometry().with_variants(SHAPES),
+        hairlines::hairlines().with_variants(SHAPES),
         primitives::underlines().with_variants(SHAPES),
         primitives::sprites().with_variants(SHAPES),
         primitives::image_fit().with_variants(SHAPES),

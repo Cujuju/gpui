@@ -245,6 +245,21 @@ fn load_path_paint(index: u32) -> PathPaint {
     );
 }
 
+fn load_hairline(instance_id: u32) -> Hairline {
+    var cursor = instance_cursor(instance_id * 18u);
+    return Hairline(
+        read_word(&cursor),
+        read_word(&cursor),
+        read_bounds(&cursor),
+        read_bounds(&cursor),
+        read_hsla(&cursor),
+        read_f32(&cursor),
+        read_f32(&cursor),
+        read_f32(&cursor),
+        read_f32(&cursor),
+    );
+}
+
 fn load_underline(instance_id: u32) -> Underline {
     var cursor = instance_cursor(instance_id * 16u);
     return Underline(

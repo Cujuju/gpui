@@ -255,6 +255,8 @@ fn generate_shader_bindings(crate_dir: &Path, out_dir: &Path) -> PathBuf {
         "ShadowInputIndex".into(),
         "Shadow".into(),
         "QuadInputIndex".into(),
+        "Hairline".into(),
+        "HairlineInputIndex".into(),
         "Underline".into(),
         "UnderlineInputIndex".into(),
         "Quad".into(),
@@ -274,6 +276,7 @@ fn generate_shader_bindings(crate_dir: &Path, out_dir: &Path) -> PathBuf {
     // Source files from gpui that define types used in shaders
     let gpui_src_paths = [
         gpui_dir.join("src/scene.rs"),
+        gpui_dir.join("src/scene/hairline.rs"),
         gpui_dir.join("src/path.rs"),
         gpui_dir.join("src/transformation.rs"),
         gpui_dir.join("src/geometry.rs"),

@@ -10,10 +10,10 @@ use std::{
 
 use anyhow::{Context, Result};
 use gpui::{
-    AtlasTextureId, Bounds, ContentMask, DevicePixels, GpuSpecs, MonochromeSprite, PaintSurface,
-    PaintedPath, PathCurve, PathPaint, PathTile, PlatformAtlas, PolychromeSprite, PrimitiveBatch,
-    Quad, ScaledPixels, Scene, Shadow, SharedTexture, Size, SubpixelSprite, SurfaceSource,
-    Underline, WindowBackgroundAppearance, quad_depth, quad_depth_scale,
+    AtlasTextureId, Bounds, ContentMask, DevicePixels, GpuSpecs, Hairline, MonochromeSprite,
+    PaintSurface, PaintedPath, PathCurve, PathPaint, PathTile, PlatformAtlas, PolychromeSprite,
+    PrimitiveBatch, Quad, ScaledPixels, Scene, Shadow, SharedTexture, Size, SubpixelSprite,
+    SurfaceSource, Underline, WindowBackgroundAppearance, quad_depth, quad_depth_scale,
 };
 use gpui_util::ResultExt;
 #[cfg(any(test, feature = "headless-renderer"))]
@@ -159,6 +159,7 @@ struct DirectXRenderPipelines {
     path_tile_pipeline: PipelineState<PathTile>,
     path_curves: StructuredBuffer<PathCurve>,
     path_paints: StructuredBuffer<PathPaint>,
+    hairline_pipeline: PipelineState<Hairline>,
     underline_pipeline: PipelineState<Underline>,
     mono_sprites: PipelineState<MonochromeSprite>,
     subpixel_sprites: PipelineState<SubpixelSprite>,
@@ -656,6 +657,7 @@ impl D3D11Renderer {
                         .sum::<usize>();
                     self.draw_paths(tiles_start..path_tile_cursor)
                 }
+                PrimitiveBatch::Hairlines(range) => self.draw_hairlines(range.start, range.len()),
                 PrimitiveBatch::Underlines(range) => self.draw_underlines(range.start, range.len()),
                 PrimitiveBatch::MonochromeSprites { texture_id, range } => {
                     self.draw_monochrome_sprites(texture_id, range.start, range.len())
@@ -913,6 +915,14 @@ impl D3D11Renderer {
             }
         }
 
+        if !scene.hairlines.is_empty() {
+            self.pipelines.hairline_pipeline.update_buffer(
+                &devices.device,
+                &devices.device_context,
+                &scene.hairlines,
+            )?;
+        }
+
         if !scene.underlines.is_empty() {
             self.pipelines.underline_pipeline.update_buffer(
                 &devices.device,
@@ -1011,6 +1021,22 @@ impl D3D11Renderer {
                 .context("batch params buffer missing")?,
             tile_range.start as u32,
             tile_range.len() as u32,
+        )
+    }
+
+    fn draw_hairlines(&mut self, start: usize, len: usize) -> Result<()> {
+        if len == 0 {
+            return Ok(());
+        }
+        let devices = self.devices.as_ref().context("devices missing")?;
+        self.pipelines.hairline_pipeline.draw_range(
+            &devices.device_context,
+            self.globals
+                .batch_params_buffer
+                .as_ref()
+                .context("batch params buffer missing")?,
+            start as u32,
+            len as u32,
         )
     }
 
@@ -1280,6 +1306,13 @@ impl DirectXRenderPipelines {
         )?;
         let path_curves = StructuredBuffer::new(device, "path_curves", 256)?;
         let path_paints = StructuredBuffer::new(device, "path_paints", 64)?;
+        let hairline_pipeline = PipelineState::new(
+            device,
+            "hairline_pipeline",
+            ShaderModule::Hairline,
+            64,
+            create_blend_state(device)?,
+        )?;
         let underline_pipeline = PipelineState::new(
             device,
             "underline_pipeline",
@@ -1324,6 +1357,7 @@ impl DirectXRenderPipelines {
             path_tile_pipeline,
             path_curves,
             path_paints,
+            hairline_pipeline,
             underline_pipeline,
             mono_sprites,
             subpixel_sprites,
@@ -2116,6 +2150,7 @@ pub(crate) mod shader_resources {
         Quad,
         OpaqueQuad,
         Shadow,
+        Hairline,
         Underline,
         PathTile,
         MonochromeSprite,
@@ -2144,6 +2179,8 @@ pub(crate) mod shader_resources {
             (ShaderModule::OpaqueQuad, ShaderStage::Fragment) => compiled_shader!("opaque_quad_ps"),
             (ShaderModule::Shadow, ShaderStage::Vertex) => compiled_shader!("shadow_vs"),
             (ShaderModule::Shadow, ShaderStage::Fragment) => compiled_shader!("shadow_ps"),
+            (ShaderModule::Hairline, ShaderStage::Vertex) => compiled_shader!("hairline_vs"),
+            (ShaderModule::Hairline, ShaderStage::Fragment) => compiled_shader!("hairline_ps"),
             (ShaderModule::Underline, ShaderStage::Vertex) => compiled_shader!("underline_vs"),
             (ShaderModule::Underline, ShaderStage::Fragment) => compiled_shader!("underline_ps"),
             (ShaderModule::PathTile, ShaderStage::Vertex) => compiled_shader!("path_tile_vs"),

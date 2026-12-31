@@ -127,6 +127,7 @@ struct WgpuPipelines {
     opaque_quads: wgpu::RenderPipeline,
     shadows: wgpu::RenderPipeline,
     path_tiles: wgpu::RenderPipeline,
+    hairlines: wgpu::RenderPipeline,
     underlines: wgpu::RenderPipeline,
     mono_sprites: wgpu::RenderPipeline,
     subpixel_sprites: Option<wgpu::RenderPipeline>,
@@ -164,6 +165,7 @@ struct InstanceBindings {
     quads: InstanceBinding,
     shadows: InstanceBinding,
     path_tiles: PathTileBinding,
+    hairlines: InstanceBinding,
     underlines: InstanceBinding,
     monochrome_sprites: InstanceBinding,
     subpixel_sprites: InstanceBinding,
@@ -947,6 +949,19 @@ impl WgpuRendererCore {
             &shader_module,
         );
 
+        let hairlines = create_pipeline(
+            "hairlines",
+            "vs_hairline",
+            "fs_hairline",
+            &layouts.globals,
+            &layouts.instances,
+            None,
+            wgpu::PrimitiveTopology::TriangleStrip,
+            &[Some(color_target.clone())],
+            false,
+            &shader_module,
+        );
+
         let underlines = create_pipeline(
             "underlines",
             "vs_underline",
@@ -1038,6 +1053,7 @@ impl WgpuRendererCore {
             opaque_quads,
             shadows,
             path_tiles,
+            hairlines,
             underlines,
             mono_sprites,
             subpixel_sprites,
@@ -1480,10 +1496,11 @@ impl WgpuRendererCore {
             .write_instances(scene, &mut instance_offset)
             .with_context(|| {
                 format!(
-                    "scene too large: {} paths, {} shadows, {} quads, {} underlines, {} monochrome sprites, {} subpixel sprites, {} polychrome sprites",
+                    "scene too large: {} paths, {} shadows, {} quads, {} hairlines, {} underlines, {} monochrome sprites, {} subpixel sprites, {} polychrome sprites",
                     scene.paths.len(),
                     scene.shadows.len(),
                     scene.quads.len(),
+                    scene.hairlines.len(),
                     scene.underlines.len(),
                     scene.monochrome_sprites.len(),
                     scene.subpixel_sprites.len(),
@@ -1612,6 +1629,12 @@ impl WgpuRendererCore {
                             &mut pass,
                         )
                     }
+                    PrimitiveBatch::Hairlines(range) => self.draw_instances(
+                        &instance_bindings.hairlines,
+                        &self.resources().pipelines.hairlines,
+                        instance_range(range),
+                        &mut pass,
+                    ),
                     PrimitiveBatch::Underlines(range) => self.draw_instances(
                         &instance_bindings.underlines,
                         &self.resources().pipelines.underlines,
@@ -1721,6 +1744,11 @@ impl WgpuRendererCore {
                 &scene.shadows,
             )?,
             path_tiles: self.write_path_tiles(scene, instance_offset)?,
+            hairlines: self.write_instance_binding(
+                "hairlines_bind_group",
+                instance_offset,
+                &scene.hairlines,
+            )?,
             underlines: self.write_instance_binding(
                 "underlines_bind_group",
                 instance_offset,
@@ -2962,9 +2990,9 @@ impl RenderingParameters {
 mod tests {
     use super::*;
     use gpui::{
-        BorderStyle, ColorSpace, ContentMask, Corners, Edges, Hsla, MonochromeSprite, PathCurve,
-        PathPaint, PathTile, Point, PolychromeSprite, Quad, Shadow, Size, SubpixelSprite,
-        Underline, linear_color_stop, linear_gradient,
+        BorderStyle, ColorSpace, ContentMask, Corners, Edges, Hairline, Hsla, MonochromeSprite,
+        PathCurve, PathPaint, PathTile, Point, PolychromeSprite, Quad, Shadow, Size,
+        SubpixelSprite, Underline, linear_color_stop, linear_gradient,
     };
     #[cfg(target_os = "linux")]
     use gpui::{DevicePixels, PlatformHeadlessRenderer, Scene};
@@ -3134,6 +3162,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<PathTile>(), 14 * 4);
         assert_eq!(std::mem::size_of::<PathCurve>(), 10 * 4);
         assert_eq!(std::mem::size_of::<PathPaint>(), 28 * 4);
+        assert_eq!(std::mem::size_of::<Hairline>(), 18 * 4);
         assert_eq!(std::mem::size_of::<Underline>(), 16 * 4);
         assert_eq!(std::mem::size_of::<MonochromeSprite>(), 28 * 4);
         assert_eq!(std::mem::size_of::<SubpixelSprite>(), 28 * 4);
