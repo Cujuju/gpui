@@ -509,6 +509,11 @@ impl TextSystem {
         Ok(())
     }
 
+    /// Returns the font file and face index when the platform provides them.
+    pub fn font_data(&self, font_id: FontId) -> Option<crate::FontData> {
+        self.platform_text_system.font_data(font_id)
+    }
+
     /// Takes the receiver for missing-glyph reports.
     ///
     /// Only one receiver is available for each text system. Returns `None` when
