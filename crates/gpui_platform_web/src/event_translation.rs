@@ -23,6 +23,11 @@ impl TouchIds {
     pub(crate) fn end(&mut self, pointer_id: i32) -> Option<TouchId> {
         self.active.remove(&pointer_id)
     }
+
+    /// Whether exactly one touch is down.
+    pub(crate) fn is_single(&self) -> bool {
+        self.active.len() == 1
+    }
 }
 
 /// Drops Shift from symbol keystrokes, as GPUI's Linux platform does.
@@ -61,9 +66,11 @@ mod tests {
         let concurrent = touch_ids.start(8).expect("concurrent touch id");
 
         assert_ne!(first, concurrent);
+        assert!(!touch_ids.is_single());
         assert_eq!(touch_ids.active(7), Some(first));
         assert_eq!(touch_ids.end(7), Some(first));
         assert_eq!(touch_ids.active(7), None);
+        assert!(touch_ids.is_single());
 
         let reused = touch_ids.start(7).expect("reused pointer touch id");
         assert_ne!(reused, first);

@@ -6801,6 +6801,11 @@ impl Window {
                 cx.propagate();
                 self.dispatch_mouse_event(&up, cx);
             }
+            RecognizedTouchGesture::Pinch(pinch) => {
+                self.mouse_position = pinch.position;
+                cx.propagate();
+                self.dispatch_mouse_event(&pinch, cx);
+            }
             RecognizedTouchGesture::TouchDrag(touch_drag) => {
                 self.mouse_position = touch_drag.start_position;
                 cx.propagate();
@@ -12245,6 +12250,51 @@ mod tests {
             assert!(!window.has_pending_keystrokes());
             assert_eq!(view.read(cx).action_count, 1);
         });
+    }
+
+    #[gpui::test]
+    fn pinch_from_touches_stays_with_the_element_under_its_center(cx: &mut TestAppContext) {
+        struct PinchView {
+            deltas: Rc<RefCell<Vec<(TouchPhase, f32)>>>,
+        }
+
+        impl Render for PinchView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let deltas = self.deltas.clone();
+                div()
+                    .size_full()
+                    .child(
+                        div()
+                            .ml(px(40.))
+                            .size(px(20.))
+                            .on_pinch(move |event, _, _| {
+                                deltas.borrow_mut().push((event.phase, event.delta));
+                            }),
+                    )
+            }
+        }
+
+        let deltas = Rc::new(RefCell::new(Vec::new()));
+        let window = cx.add_window({
+            let deltas = deltas.clone();
+            move |_, _| PinchView { deltas }
+        });
+        cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
+            .unwrap();
+        // Both touches are outside the element, only their center is inside.
+        dispatch_touch(window, cx, TouchId(1), TouchPhase::Started, 0.);
+        dispatch_touch(window, cx, TouchId(2), TouchPhase::Started, 100.);
+        dispatch_touch(window, cx, TouchId(2), TouchPhase::Moved, 200.);
+        dispatch_touch(window, cx, TouchId(1), TouchPhase::Ended, 0.);
+        dispatch_touch(window, cx, TouchId(2), TouchPhase::Moved, 300.);
+        assert_eq!(
+            deltas.borrow().as_slice(),
+            [
+                (TouchPhase::Started, 0.),
+                (TouchPhase::Moved, 1.),
+                (TouchPhase::Ended, 0.),
+            ]
+        );
     }
 
     fn dispatch_touch<T: 'static>(
