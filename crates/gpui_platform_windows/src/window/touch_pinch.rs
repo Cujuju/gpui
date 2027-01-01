@@ -4,7 +4,10 @@ use gpui::{Modifiers, PinchEvent, Pixels, Point, TouchPhase};
 use smallvec::SmallVec;
 use windows::Win32::{
     Foundation::{LPARAM, POINT},
-    UI::Input::Touch::*,
+    UI::{
+        Input::Touch::*,
+        WindowsAndMessaging::{GetSystemMetrics, SM_XVIRTUALSCREEN},
+    },
 };
 
 use crate::util::logical_point;
@@ -15,7 +18,7 @@ pub(super) const GF_END: u32 = 0x4;
 
 /// Fingers closer together than this many pixels count as this far apart, so
 /// that the scale stays finite.
-const MIN_DISTANCE: u32 = 1;
+const MIN_DISTANCE: i32 = 1;
 
 /// Reads the gesture of a `WM_GESTURE` message. Its handle stays open.
 pub(super) fn gesture_info(lparam: LPARAM) -> Option<GESTUREINFO> {
@@ -26,6 +29,21 @@ pub(super) fn gesture_info(lparam: LPARAM) -> Option<GESTUREINFO> {
     // SAFETY: `info` is valid and has its size set. Windows checks the handle.
     unsafe { GetGestureInfo(HGESTUREINFO(lparam.0 as _), &mut info) }.ok()?;
     Some(info)
+}
+
+/// The left edge of all screens together. It is negative with a screen to the
+/// left of the main one.
+pub(super) fn screens_left() -> i32 {
+    // SAFETY: Takes no pointers.
+    unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) }
+}
+
+/// The distance between the fingers in pixels. It is in the low half of the
+/// arguments, and Windows moves it by the left edge of the screens as if it
+/// were an x position.
+fn finger_distance(info: &GESTUREINFO, screens_left: i32) -> u32 {
+    let distance = (info.ullArguments as i32).saturating_sub(screens_left);
+    distance.max(MIN_DISTANCE) as u32
 }
 
 #[derive(Clone, Copy)]
@@ -44,11 +62,12 @@ pub(super) struct TouchPinch {
 
 impl TouchPinch {
     /// Returns the events for a gesture message. `center` is the gesture's
-    /// location in client pixels.
+    /// location in client pixels, `screens_left` comes from [`screens_left`].
     pub(super) fn events(
         &self,
         info: &GESTUREINFO,
         center: POINT,
+        screens_left: i32,
         scale_factor: f32,
         modifiers: Modifiers,
     ) -> SmallVec<[PinchEvent; 2]> {
@@ -73,8 +92,7 @@ impl TouchPinch {
             return events;
         }
 
-        // The distance is in the low half, as Microsoft's samples read it.
-        let distance = (info.ullArguments as u32).max(MIN_DISTANCE);
+        let distance = finger_distance(info, screens_left);
         let mut pinch = self.active.get().unwrap_or_else(|| {
             let center = logical_point(center.x as f32, center.y as f32, scale_factor);
             let pinch = ActivePinch { center, distance };
@@ -130,7 +148,7 @@ mod tests {
             ..Default::default()
         };
         pinch
-            .events(&info, center, scale_factor, Modifiers::default())
+            .events(&info, center, 0, scale_factor, Modifiers::default())
             .into_vec()
     }
 
@@ -181,6 +199,20 @@ mod tests {
         for event in [&started[0], &zoomed[0], &ended[0]] {
             assert_eq!(event.position, point(px(200.), px(100.)));
         }
+    }
+
+    #[test]
+    fn zoom_is_the_same_with_a_screen_on_the_left() {
+        // Recorded on Windows 10 with the fingers 192, 138 and 50 pixels apart.
+        let recorded = [0xffff_f850, 0xffff_f81a, 0xffff_f7c2];
+        let distances = recorded.map(|arguments| {
+            let info = GESTUREINFO {
+                ullArguments: arguments,
+                ..Default::default()
+            };
+            finger_distance(&info, -2160)
+        });
+        assert_eq!(distances, [192, 138, 50]);
     }
 
     #[test]

@@ -28,7 +28,7 @@ use crate::messages::{
 };
 use crate::system_settings::WheelScrollAmount;
 use crate::util::{HiLoWord, logical_point};
-use crate::window::touch_pinch::gesture_info;
+use crate::window::touch_pinch::{gesture_info, screens_left};
 use crate::window::{
     CaptionButton, CaptionButtonPress, WindowsWindowInner, WindowsWindowState,
     is_window_presentable, start_file_drag,
@@ -1645,10 +1645,13 @@ impl WindowsWindowInner {
         // SAFETY: `handle` is this live window and `center` is valid.
         unsafe { ScreenToClient(handle, &mut center).ok().log_err() };
         let scale_factor = self.state.scale_factor.get();
-        let events =
-            self.state
-                .touch_pinch
-                .events(&info, center, scale_factor, current_modifiers());
+        let events = self.state.touch_pinch.events(
+            &info,
+            center,
+            screens_left(),
+            scale_factor,
+            current_modifiers(),
+        );
         if !events.is_empty()
             && let Some(mut func) = self.state.callbacks.input.take()
         {
