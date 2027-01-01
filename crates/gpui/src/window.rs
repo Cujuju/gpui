@@ -3975,7 +3975,7 @@ impl Window {
         } else if self.sprite_atlas.take_glyphs_invalidated() {
             self.glyph_cache.clear();
         }
-        self.draw_roots(cx);
+        self.draw_roots(prev_root, cx);
 
         self.sweep_freed_records(prev_root);
 
@@ -4213,7 +4213,7 @@ impl Window {
         self.refresh();
     }
 
-    fn draw_roots(&mut self, cx: &mut App) {
+    fn draw_roots(&mut self, prev_root: FrameRecordId, cx: &mut App) {
         self.invalidator.set_phase(DrawPhase::Prepaint);
         self.tooltip_bounds.take();
 
@@ -4296,6 +4296,7 @@ impl Window {
         let paint_start = self.window_profiler.now();
         self.invalidator.set_phase(DrawPhase::Paint);
         self.rendered_frame.scene.clear();
+        self.rendered_frame.records.drop_replaced_paint(prev_root);
         root_element.paint(self, cx);
 
         #[cfg(any(feature = "inspector", debug_assertions))]
