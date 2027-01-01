@@ -1,3 +1,4 @@
+mod round_stroke;
 mod winding;
 
 pub(crate) use winding::PathTiles;
@@ -297,10 +298,17 @@ impl PathBuilder {
         };
 
         Ok(match self.style {
-            PathStyle::Stroke(options) => (
-                Self::stroke_outline(&path, &options, self.dash_array.as_deref())?,
-                FillRule::NonZero,
-            ),
+            PathStyle::Stroke(options) => {
+                let dash_array = self.dash_array.as_deref();
+                let curves = match solid_round_line(&path, &options, dash_array) {
+                    Some(points) => {
+                        round_stroke::stroke(&points, options.line_width, STROKE_RESOLUTION_SCALE)
+                            .into_curves()?
+                    }
+                    None => Self::stroke_outline(&path, &options, dash_array)?,
+                };
+                (curves, FillRule::NonZero)
+            }
             PathStyle::Fill(options) => (Self::fill_outline(&path)?, options.fill_rule),
         })
     }
@@ -596,6 +604,30 @@ fn downward(from: Point<f32>, to: Point<f32>) -> (Point<f32>, Point<f32>, f32) {
 /// dashes. Round joins and caps ignore it: their arcs are approximated to 0.25
 /// logical pixels.
 const STROKE_RESOLUTION_SCALE: f32 = 2.0;
+
+/// The points of a path that [`round_stroke`] can stroke.
+fn solid_round_line(
+    path: &lyon_path::Path,
+    options: &StrokeOptions,
+    dash_array: Option<&[Pixels]>,
+) -> Option<Vec<Point<f32>>> {
+    if dash_array.is_some()
+        || options.line_join != LineJoin::Round
+        || options.line_cap != LineCap::Butt
+    {
+        return None;
+    }
+    let mut points = Vec::with_capacity(path.iter().size_hint().0);
+    for event in path.iter() {
+        match event {
+            Event::Begin { at } if points.is_empty() => points.push(point(at.x, at.y)),
+            Event::Line { to, .. } => points.push(point(to.x, to.y)),
+            Event::End { close: false, .. } => {}
+            _ => return None,
+        }
+    }
+    round_stroke::accepts(&points, options.line_width).then_some(points)
+}
 
 /// Returns [`None`] for empty geometry.
 fn skia_path(path: &lyon_path::Path) -> Option<tiny_skia_path::Path> {
