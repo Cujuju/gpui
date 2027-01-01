@@ -3,6 +3,7 @@
 mod direct_manipulation;
 mod events;
 mod registry;
+mod touch_pinch;
 
 use std::{
     cell::{Cell, RefCell},
@@ -50,6 +51,7 @@ use crate::util::{
     configure_dwm_dark_mode, get_window_long, logical_point, set_window_long, windows_build_number,
 };
 use crate::window::direct_manipulation::DirectManipulationHandler;
+use crate::window::touch_pinch::TouchPinch;
 use gpui::*;
 
 pub(crate) use registry::WindowRegistry;
@@ -177,6 +179,7 @@ struct WindowsWindowState {
     mouse_tracking: Cell<bool>,
     last_visibility: Cell<Option<WindowVisibility>>,
     direct_manipulation: DirectManipulationHandler,
+    touch_pinch: TouchPinch,
 
     renderer: RefCell<GraphicsRenderer>,
     /// Set when the next `draw_window` call must be treated as a forced
@@ -288,6 +291,7 @@ impl WindowsWindowState {
             pending_show: Cell::new(None),
             hwnd,
             direct_manipulation,
+            touch_pinch: TouchPinch::default(),
             a11y: A11yState::default(),
             mouse_position: Cell::new(Point::default()),
             pending_external_drag: RefCell::new(None),

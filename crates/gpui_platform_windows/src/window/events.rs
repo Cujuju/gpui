@@ -9,7 +9,7 @@ use windows::{
         UI::{
             Controls::*,
             HiDpi::*,
-            Input::{Ime::*, KeyboardAndMouse::*},
+            Input::{Ime::*, KeyboardAndMouse::*, Touch::*},
             WindowsAndMessaging::*,
         },
     },
@@ -28,6 +28,7 @@ use crate::messages::{
 };
 use crate::system_settings::WheelScrollAmount;
 use crate::util::{HiLoWord, logical_point};
+use crate::window::touch_pinch::gesture_info;
 use crate::window::{
     CaptionButton, CaptionButtonPress, WindowsWindowInner, WindowsWindowState,
     is_window_presentable, start_file_drag,
@@ -161,6 +162,7 @@ impl WindowsWindowInner {
             WM_SETTINGCHANGE => self.handle_system_settings_changed(handle, wparam, lparam),
             WM_INPUTLANGCHANGE => self.handle_input_language_changed(),
             WM_SHOWWINDOW => self.handle_window_visibility_changed(handle, wparam),
+            WM_GESTURE => self.handle_gesture_msg(handle, lparam),
             DM_POINTERHITTEST => self.handle_dm_pointer_hit_test(wparam),
             WM_GETOBJECT => self.handle_wm_getobject(wparam, lparam),
             WM_GPUI_PRESENTABILITY_CHANGED => self.handle_presentability_changed(wparam),
@@ -1629,6 +1631,38 @@ impl WindowsWindowInner {
         // between) is treated as a forced render so it both clears
         // `skip_draws` and bypasses the view cache.
         self.state.force_render_pending.set(true);
+        Some(0)
+    }
+
+    /// Takes the zoom gestures of touchscreens. `DefWindowProc` gets all others
+    /// and makes mouse and scroll messages of them.
+    fn handle_gesture_msg(&self, handle: HWND, lparam: LPARAM) -> Option<isize> {
+        let info = gesture_info(lparam)?;
+        let mut center = POINT {
+            x: info.ptsLocation.x.into(),
+            y: info.ptsLocation.y.into(),
+        };
+        // SAFETY: `handle` is this live window and `center` is valid.
+        unsafe { ScreenToClient(handle, &mut center).ok().log_err() };
+        let scale_factor = self.state.scale_factor.get();
+        let events =
+            self.state
+                .touch_pinch
+                .events(&info, center, scale_factor, current_modifiers());
+        if !events.is_empty()
+            && let Some(mut func) = self.state.callbacks.input.take()
+        {
+            for event in events {
+                func(PlatformInput::Pinch(event));
+            }
+            self.state.callbacks.input.set(Some(func));
+        }
+        if info.dwID != GID_ZOOM.0 {
+            // `DefWindowProc` closes the handle.
+            return None;
+        }
+        // SAFETY: Whoever handles the message closes its handle, once.
+        unsafe { CloseGestureInfoHandle(HGESTUREINFO(lparam.0 as _)) }.log_err();
         Some(0)
     }
 
