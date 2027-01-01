@@ -1,6 +1,8 @@
+mod memory;
 mod round_stroke;
 mod winding;
 
+pub(crate) use memory::PathMemory;
 pub(crate) use winding::PathTiles;
 
 use anyhow::{Error, bail};
@@ -285,12 +287,16 @@ impl PathBuilder {
 
     /// Builds into a [`Path`].
     pub fn build(self) -> Result<Path, Error> {
-        let (curves, fill_rule) = self.outline()?;
-        Ok(Path::from_curves(curves, fill_rule))
+        let (shape, fill_rule) = self.shape()?;
+        Ok(Path(Arc::new(PathData {
+            shape,
+            tiles: Mutex::default(),
+            even_odd: matches!(fill_rule, FillRule::EvenOdd),
+        })))
     }
 
-    /// The closed contours to fill, and the rule to fill them by.
-    fn outline(self) -> Result<(Vec<PathCurve>, FillRule), Error> {
+    /// The shape to fill, and the rule to fill it by.
+    fn shape(self) -> Result<(Shape, FillRule), Error> {
         let path = if let Some(transform) = self.transform {
             self.raw.build().transformed(&transform)
         } else {
@@ -300,16 +306,15 @@ impl PathBuilder {
         Ok(match self.style {
             PathStyle::Stroke(options) => {
                 let dash_array = self.dash_array.as_deref();
-                let curves = match solid_round_line(&path, &options, dash_array) {
-                    Some(points) => {
-                        round_stroke::stroke(&points, options.line_width, STROKE_RESOLUTION_SCALE)
-                            .into_curves()?
-                    }
-                    None => Self::stroke_outline(&path, &options, dash_array)?,
+                let shape = match solid_round_line(&path, &options, dash_array) {
+                    Some(points) => Shape::RoundLine(points, options.line_width),
+                    None => Shape::Curves(Self::stroke_outline(&path, &options, dash_array)?),
                 };
-                (curves, FillRule::NonZero)
+                (shape, FillRule::NonZero)
             }
-            PathStyle::Fill(options) => (Self::fill_outline(&path)?, options.fill_rule),
+            PathStyle::Fill(options) => {
+                (Shape::Curves(Self::fill_outline(&path)?), options.fill_rule)
+            }
         })
     }
 
@@ -425,19 +430,28 @@ pub struct Path(Arc<PathData>);
 
 #[derive(Debug)]
 struct PathData {
-    /// Closed contours of monotone curves, in logical pixels.
-    curves: Vec<PathCurve>,
+    shape: Shape,
     tiles: Mutex<Option<(f32, Arc<PathTiles>)>>,
     even_odd: bool,
 }
 
+/// In logical pixels.
+#[derive(Debug)]
+enum Shape {
+    /// Closed contours of monotone curves.
+    Curves(Vec<PathCurve>),
+    /// Points that [`round_stroke`] accepts, and the width. Stroked whenever they are binned,
+    /// since the curves take many times the memory of the points.
+    RoundLine(Vec<Point<f32>>, f32),
+}
+
 impl Path {
-    fn from_curves(curves: Vec<PathCurve>, fill_rule: FillRule) -> Self {
-        Self(Arc::new(PathData {
-            curves,
-            tiles: Mutex::default(),
-            even_odd: matches!(fill_rule, FillRule::EvenOdd),
-        }))
+    #[cfg(test)]
+    fn curves(&self) -> Vec<PathCurve> {
+        match &self.0.shape {
+            Shape::Curves(curves) => curves.clone(),
+            Shape::RoundLine(points, width) => round_stroke::stroke(points, *width, Vec::new()),
+        }
     }
 
     pub(crate) fn even_odd(&self) -> bool {
@@ -445,14 +459,24 @@ impl Path {
     }
 
     /// Clones share one scale. Earlier paints own their tiles across scale changes.
-    pub(crate) fn bin(&self, scale: f32) -> Arc<PathTiles> {
+    pub(crate) fn bin(&self, scale: f32, memory: &Arc<PathMemory>) -> Arc<PathTiles> {
         let mut last = self.0.tiles.lock();
         if let Some((cached_scale, tiles)) = last.as_ref()
             && *cached_scale == scale
         {
             return tiles.clone();
         }
-        let tiles = Arc::new(winding::bin(&self.0.curves, self.0.even_odd, scale));
+        let bin = |curves: &[PathCurve]| winding::bin(curves, self.0.even_odd, scale, memory);
+        let tiles = Arc::new(match &self.0.shape {
+            Shape::Curves(curves) => bin(curves),
+            Shape::RoundLine(points, width) => {
+                let room = memory.take(points.len() * round_stroke::CURVES_PER_POINT);
+                let curves = round_stroke::stroke(points, *width, room);
+                let tiles = bin(&curves);
+                memory.give_back(curves);
+                tiles
+            }
+        });
         *last = Some((scale, tiles.clone()));
         tiles
     }

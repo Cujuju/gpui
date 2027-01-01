@@ -29,8 +29,9 @@
 //! example, a large rectangle can become nine tiles: four corners, four edges, and
 //! an interior.
 
+use super::{PathMemory, memory::Curves};
 use crate::{Bounds, PathCurve, PathTile, Point, ScaledPixels, point};
-use std::cell::RefCell;
+use std::{cell::RefCell, sync::Arc};
 
 /// A pixel is partly covered when the path comes within half a pixel of its center, so
 /// tiles are trimmed to this distance from their curves.
@@ -69,7 +70,7 @@ pub(crate) struct PathTiles {
     bounds: Bounds<ScaledPixels>,
     tiles: Vec<PathTile>,
     /// Every tile's curve list, concatenated.
-    curves: Vec<PathCurve>,
+    curves: Curves,
 }
 
 impl PathTiles {
@@ -85,7 +86,7 @@ impl PathTiles {
     }
 
     pub(crate) fn curves(&self) -> &[PathCurve] {
-        &self.curves
+        &self.curves.curves
     }
 
     /// A mask belongs to the paint, never to the shared geometry.
@@ -104,7 +105,12 @@ thread_local! {
     static BINS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-pub(super) fn bin(curves: &[PathCurve], even_odd: bool, scale: f32) -> PathTiles {
+pub(super) fn bin(
+    curves: &[PathCurve],
+    even_odd: bool,
+    scale: f32,
+    memory: &Arc<PathMemory>,
+) -> PathTiles {
     #[cfg(test)]
     BINS.set(BINS.get() + 1);
     debug_assert!(scale > 0.0 && scale.is_finite(), "invalid scale {scale}");
@@ -119,7 +125,7 @@ pub(super) fn bin(curves: &[PathCurve], even_odd: bool, scale: f32) -> PathTiles
         };
         binner.find_spans(&grid);
         binner.fill_cells();
-        let (tiles, curves) = binner.merge_cells(&grid, even_odd);
+        let (tiles, curves) = binner.merge_cells(&grid, even_odd, memory);
         let device = |p: Point<f32>| point(ScaledPixels(p.x), ScaledPixels(p.y));
         PathTiles {
             bounds: Bounds::from_corners(device(min), device(max)),
@@ -307,7 +313,12 @@ impl Binner {
         }
     }
 
-    fn merge_cells(&mut self, grid: &Grid, even_odd: bool) -> (Vec<PathTile>, Vec<PathCurve>) {
+    fn merge_cells(
+        &mut self,
+        grid: &Grid,
+        even_odd: bool,
+        memory: &Arc<PathMemory>,
+    ) -> (Vec<PathTile>, Curves) {
         let Binner {
             input,
             steps,
@@ -319,7 +330,7 @@ impl Binner {
         } = self;
         let mut tiles: Vec<PathTile> = Vec::new();
         // Each listing is copied at most once.
-        let mut curves = Vec::with_capacity(listings.len());
+        let mut curves = memory.take(listings.len());
         above.clear();
         let mut cell_start = 0;
         for row in 0..grid.rows {
@@ -421,7 +432,8 @@ impl Binner {
             }
             std::mem::swap(above, runs);
         }
-        (tiles, curves)
+        let memory = Arc::downgrade(memory);
+        (tiles, Curves { curves, memory })
     }
 }
 
@@ -744,7 +756,7 @@ mod tests {
     #[test]
     fn rectangle_is_nine_tiles() {
         let path = square(100., 40., 900., 600.);
-        assert_eq!(path.bin(1.25).tiles.len(), 9);
+        assert_eq!(path.bin(1.25, &Arc::default()).tiles.len(), 9);
     }
 
     /// A path far larger than the window is binned coarsely, and painting it
@@ -752,7 +764,7 @@ mod tests {
     #[test]
     fn huge_path_paints_only_visible_tiles() {
         let path = square(-20000., -20000., 20000., 20000.);
-        let tile_count = path.bin(1.5).tiles.len();
+        let tile_count = path.bin(1.5, &Arc::default()).tiles.len();
         assert!(tile_count < 10_000, "{tile_count} tiles");
 
         let mask = Bounds {
@@ -776,11 +788,11 @@ mod tests {
     fn overflowing_paths_are_skipped() {
         let radius = f32::MAX / 4.0;
         let path = square(-radius, -radius, radius, radius);
-        assert!(!path.bin(1.0).tiles.is_empty());
-        assert!(path.bin(4.0).tiles.is_empty());
+        assert!(!path.bin(1.0, &Arc::default()).tiles.is_empty());
+        assert!(path.bin(4.0, &Arc::default()).tiles.is_empty());
         let radius = f32::MAX * 0.75;
         let path = square(-radius, -radius, radius, radius);
-        assert!(path.bin(1.0).tiles.is_empty());
+        assert!(path.bin(1.0, &Arc::default()).tiles.is_empty());
     }
 
     /// A non-finite point fails the whole path. Dropping only its segments
@@ -839,7 +851,7 @@ mod tests {
             ("stroke", stroke),
             ("dashed stroke", dashed),
         ] {
-            let (curves, _) = builder.outline().unwrap();
+            let curves = builder.build().unwrap().curves();
             let mut balance = FxHashMap::<(u32, u32), i32>::default();
             for curve in &curves {
                 for (endpoint, step) in curve.endpoints() {

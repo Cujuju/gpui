@@ -42,8 +42,8 @@
 #[cfg(test)]
 mod tests;
 
-use super::Outline;
-use crate::{Point, point};
+use super::{Outline, STROKE_RESOLUTION_SCALE};
+use crate::{PathCurve, Point, point};
 
 /// tiny-skia's `SCALAR_NEARLY_ZERO`.
 const NEARLY_ZERO: f32 = 1.0 / 4096.0;
@@ -55,6 +55,10 @@ const QUADRANT_WEIGHT: f32 = std::f32::consts::FRAC_1_SQRT_2;
 /// of overflow is left out. Lines beyond it aren't accepted.
 const MAX_COORDINATE: f32 = 1e9;
 
+/// The room that a line's curves need, unless it is very wide: two per segment and up to six per
+/// corner.
+pub(super) const CURVES_PER_POINT: usize = 8;
+
 /// Whether the points and the width are ones that [`stroke`] can take.
 pub(super) fn accepts(points: &[Point<f32>], width: f32) -> bool {
     width > 0.0
@@ -64,14 +68,18 @@ pub(super) fn accepts(points: &[Point<f32>], width: f32) -> bool {
             .all(|p| p.x.abs() <= MAX_COORDINATE && p.y.abs() <= MAX_COORDINATE)
 }
 
-/// Strokes the line through `points`. Points too close to the one before them are skipped.
-pub(super) fn stroke(points: &[Point<f32>], width: f32, resolution_scale: f32) -> Outline {
+/// Strokes the line through `points` into the empty `room`. Points too close to the one before them are skipped.
+pub(super) fn stroke(points: &[Point<f32>], width: f32, room: Vec<PathCurve>) -> Vec<PathCurve> {
+    let resolution_scale = STROKE_RESOLUTION_SCALE;
     let radius = width * 0.5;
     let tolerance = NEARLY_ZERO * (1.0 / (resolution_scale * 4.0));
-    let mut outer = Outline::default();
+    let mut outer = Outline {
+        curves: room,
+        ..Default::default()
+    };
     let mut inner = Inner::default();
     let Some((&first, rest)) = points.split_first() else {
-        return outer;
+        return outer.curves;
     };
     let mut from = first;
     let mut last_unit_normal = None;
@@ -98,7 +106,9 @@ pub(super) fn stroke(points: &[Point<f32>], width: f32, resolution_scale: f32) -
         last_unit_normal = Some(unit_normal);
     }
     inner.append_reversed(&mut outer);
-    outer
+    outer.close();
+    debug_assert!(!outer.non_finite, "accepted points give finite curves");
+    outer.curves
 }
 
 /// Rounds the side of a corner that opens, and takes the other side through the corner.

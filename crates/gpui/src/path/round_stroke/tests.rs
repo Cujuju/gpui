@@ -54,7 +54,7 @@ impl Line {
         let case = format!("{:?} {dash:?} {:?}", self.options, self.points);
         match (self.builder().build(), expected) {
             (Ok(path), Ok(expected)) => {
-                assert_eq!(bits(&path.0.curves), bits(&expected), "{case}")
+                assert_eq!(bits(&path.curves()), bits(&expected), "{case}")
             }
             (path, expected) => assert_eq!(path.is_err(), expected.is_err(), "{case}"),
         }
