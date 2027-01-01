@@ -1223,7 +1223,7 @@ impl PlatformWindow for WindowsWindow {
                         0,
                         size.width.0 + left + right,
                         size.height.0 + top + bottom,
-                        SWP_NOMOVE,
+                        SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
                     )
                     .context("unable to set window content size")
                     .log_err();
@@ -4141,6 +4141,46 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn placing_an_inactive_window_keeps_the_active_window_and_stacking_order() -> anyhow::Result<()>
+    {
+        use super::{SW_SHOWNA, SetActiveWindow, ShowWindow};
+        use gpui::{Platform, WindowBounds, WindowKind};
+        use std::rc::Rc;
+
+        let _desktop = private_desktop()?;
+        let platform = Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        inspect_window_on(
+            platform.clone(),
+            WindowBounds::Windowed,
+            None,
+            async move |cx, inactive, initial| {
+                let active = open_on_private_desktop(cx, WindowKind::Normal).await?;
+                let active_handle = platform.window_for_test(active).unwrap().handle;
+                // SAFETY: Both HWNDs belong to this test thread on a private desktop.
+                unsafe {
+                    let _ = ShowWindow(inactive, SW_SHOWNA);
+                    let _ = ShowWindow(active, SW_SHOWNA);
+                    let _ = SetActiveWindow(active);
+                }
+                let requested = size(px(520.), px(360.));
+                let updates: [fn(&mut gpui::Window, Bounds<gpui::Pixels>); 2] = [
+                    |window, bounds| window.resize(bounds.size),
+                    |window, bounds| window.set_bounds(bounds, None),
+                ];
+                for update in updates {
+                    anyhow::ensure!(platform.active_window() == Some(active_handle));
+                    let bounds = Bounds::new(initial.origin + point(px(30.), px(40.)), requested);
+                    update_and_wait(cx, |window| update(window, bounds)).await;
+                    anyhow::ensure!(cx.update(|window, _| window.viewport_size())? != initial.size);
+                    anyhow::ensure!(platform.active_window() == Some(active_handle));
+                    anyhow::ensure!(platform.window_stack().unwrap()[0] == active_handle);
+                }
+                Ok(())
+            },
+        )?
     }
 
     #[test]
