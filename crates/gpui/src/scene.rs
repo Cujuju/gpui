@@ -3,9 +3,11 @@
 
 mod bounds_tree;
 mod hairline;
+mod path_buffers;
 
 use bounds_tree::BoundsTree;
 pub use hairline::Hairline;
+pub use path_buffers::PathBuffers;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
