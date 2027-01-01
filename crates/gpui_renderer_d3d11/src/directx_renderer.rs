@@ -11,9 +11,10 @@ use std::{
 use anyhow::{Context, Result};
 use gpui::{
     AtlasTextureId, Bounds, ContentMask, DevicePixels, GpuSpecs, Hairline, MonochromeSprite,
-    PaintSurface, PaintedPath, PathCurve, PathPaint, PathTile, PlatformAtlas, PolychromeSprite,
-    PrimitiveBatch, Quad, ScaledPixels, Scene, Shadow, SharedTexture, Size, SubpixelSprite,
-    SurfaceSource, Underline, WindowBackgroundAppearance, quad_depth, quad_depth_scale,
+    PaintSurface, PaintedPath, PathBuffers, PathCurve, PathPaint, PathTile, PlatformAtlas,
+    PolychromeSprite, PrimitiveBatch, Quad, ScaledPixels, Scene, Shadow, SharedTexture, Size,
+    SubpixelSprite, SurfaceSource, Underline, WindowBackgroundAppearance, quad_depth,
+    quad_depth_scale,
 };
 use gpui_util::ResultExt;
 #[cfg(any(test, feature = "headless-renderer"))]
@@ -108,6 +109,7 @@ pub struct D3D11Renderer {
     resources: Option<DirectXResources>,
     globals: DirectXGlobalElements,
     pipelines: DirectXRenderPipelines,
+    path_buffers: PathBuffers,
     direct_composition: Option<DirectComposition>,
     font_rendering_params: FontRenderingParams,
     invalidate_devices: Arc<AtomicBool>,
@@ -306,6 +308,7 @@ impl D3D11Renderer {
             resources: Some(resources),
             globals,
             pipelines,
+            path_buffers: PathBuffers::default(),
             direct_composition,
             font_rendering_params,
             invalidate_devices,
@@ -883,24 +886,22 @@ impl D3D11Renderer {
         }
 
         if !scene.paths.is_empty() {
-            let mut paints = Vec::with_capacity(scene.paths.len());
-            let mut curves = Vec::new();
-            let mut tiles = Vec::new();
-            for path in &scene.paths {
-                path.append_to(&mut paints, &mut curves, &mut tiles);
-            }
-
+            self.path_buffers.fill(&scene.paths);
             self.pipelines.path_tile_pipeline.update_buffer(
                 &devices.device,
                 &devices.device_context,
-                &tiles,
+                self.path_buffers.tiles(),
             )?;
-            self.pipelines
-                .path_curves
-                .write(&devices.device, &devices.device_context, &curves)?;
-            self.pipelines
-                .path_paints
-                .write(&devices.device, &devices.device_context, &paints)?;
+            self.pipelines.path_curves.write(
+                &devices.device,
+                &devices.device_context,
+                self.path_buffers.curves(),
+            )?;
+            self.pipelines.path_paints.write(
+                &devices.device,
+                &devices.device_context,
+                self.path_buffers.paints(),
+            )?;
             let buffers = [
                 self.pipelines.path_curves.view.clone(),
                 self.pipelines.path_paints.view.clone(),

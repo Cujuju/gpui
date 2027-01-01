@@ -2,8 +2,8 @@ use crate::{CompositorGpuHint, DeviceErrorState, WgpuAtlas, WgpuContext};
 use anyhow::{Context as _, Result};
 use bytemuck::{Pod, Zeroable};
 use gpui::{
-    AtlasTextureId, Bounds, DevicePixels, GpuSpecs, PaintedPath, PrimitiveBatch, ScaledPixels,
-    Scene, Size, get_gamma_correction_ratios, quad_depth, quad_depth_scale,
+    AtlasTextureId, Bounds, DevicePixels, GpuSpecs, PaintedPath, PathBuffers, PrimitiveBatch,
+    ScaledPixels, Scene, Size, get_gamma_correction_ratios, quad_depth, quad_depth_scale,
 };
 use gpui_util::collections::FxHashMap;
 use log::warn;
@@ -221,6 +221,7 @@ struct WgpuRendererCore {
     max_instance_data_size: u64,
     instance_data_alignment: u64,
     uses_texture_instance_data: bool,
+    path_buffers: PathBuffers,
     rendering_params: RenderingParameters,
     is_bgr: bool,
     dual_source_blending: bool,
@@ -1403,6 +1404,7 @@ impl WgpuRendererCore {
             max_instance_data_size,
             instance_data_alignment,
             uses_texture_instance_data,
+            path_buffers: PathBuffers::default(),
             rendering_params,
             is_bgr: false,
             dual_source_blending,
@@ -2017,23 +2019,21 @@ impl WgpuRendererCore {
         scene: &Scene,
         instance_offset: &mut u64,
     ) -> Result<PathTileBinding> {
-        let mut paint_data = Vec::with_capacity(scene.paths.len());
-        let mut curve_data = Vec::new();
-        let mut tile_data = Vec::new();
-        for path in &scene.paths {
-            path.append_to(&mut paint_data, &mut curve_data, &mut tile_data);
-        }
+        // Taken out, since writing them borrows the whole renderer.
+        let mut buffers = std::mem::take(&mut self.path_buffers);
+        buffers.fill(&scene.paths);
 
         // All three arrays are bound together, so they must not be split by a
         // grow partway through.
-        let reserved = self.instance_allocation_bound(&paint_data)
-            + self.instance_allocation_bound(&curve_data)
-            + self.instance_allocation_bound(&tile_data);
+        let reserved = self.instance_allocation_bound(buffers.paints())
+            + self.instance_allocation_bound(buffers.curves())
+            + self.instance_allocation_bound(buffers.tiles());
         self.reserve_instance_data(instance_offset, reserved)?;
 
-        let paints = self.write_instance_data(instance_offset, &paint_data)?;
-        let curves = self.write_instance_data(instance_offset, &curve_data)?;
-        let tiles = self.write_instance_data(instance_offset, &tile_data)?;
+        let paints = self.write_instance_data(instance_offset, buffers.paints())?;
+        let curves = self.write_instance_data(instance_offset, buffers.curves())?;
+        let tiles = self.write_instance_data(instance_offset, buffers.tiles())?;
+        self.path_buffers = buffers;
 
         let resources = self.resources();
         let bind_group = if self.uses_texture_instance_data {

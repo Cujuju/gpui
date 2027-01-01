@@ -4,8 +4,8 @@ use block2::RcBlock;
 #[cfg(any(test, feature = "headless-renderer"))]
 use gpui::BgraImage;
 use gpui::{
-    AtlasTextureId, Bounds, ContentMask, DevicePixels, PaintSurface, PaintedPath, PrimitiveBatch,
-    ScaledPixels, Scene, Size, quad_depth, quad_depth_scale, size,
+    AtlasTextureId, Bounds, ContentMask, DevicePixels, PaintSurface, PaintedPath, PathBuffers,
+    PrimitiveBatch, ScaledPixels, Scene, Size, quad_depth, quad_depth_scale, size,
 };
 use objc2::{Message, rc::Retained, runtime::ProtocolObject};
 use objc2_core_foundation::{CFRetained, CGSize};
@@ -142,6 +142,7 @@ pub struct MetalRenderer {
     depth_test_state: Retained<ProtocolObject<dyn MTLDepthStencilState>>,
     depth_texture: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
     instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>,
+    path_buffers: PathBuffers,
     sprite_atlas: Rc<MetalAtlas>,
     core_video_texture_cache: CFRetained<CVMetalTextureCache>,
     /// Offscreen render target reused across `render_scene` calls when
@@ -410,6 +411,7 @@ impl MetalRenderer {
             depth_test_state,
             depth_texture: None,
             instance_buffer_pool,
+            path_buffers: PathBuffers::default(),
             sprite_atlas,
             core_video_texture_cache,
             #[cfg(any(test, feature = "headless-renderer"))]
@@ -559,7 +561,7 @@ impl MetalRenderer {
             &self.instance_buffer_pool,
             self.is_unified_memory,
         )?;
-        let instance_bindings = write_instances(scene, &mut writer).with_context(|| {
+        let instance_bindings = write_instances(scene, &mut self.path_buffers, &mut writer).with_context(|| {
             format!(
                 "writing instance data: {} paths, {} shadows, {} quads, {} hairlines, {} underlines, {} mono, {} poly, {} surfaces",
                 scene.paths.len(),
@@ -1502,18 +1504,17 @@ struct InstanceBindings {
     native_views: InstanceBinding,
 }
 
-fn write_instances(scene: &Scene, writer: &mut InstanceBufferWriter) -> Result<InstanceBindings> {
-    let mut path_paints = Vec::with_capacity(scene.paths.len());
-    let mut path_curves = Vec::new();
-    let mut path_tiles = Vec::new();
-    for path in &scene.paths {
-        path.append_to(&mut path_paints, &mut path_curves, &mut path_tiles);
-    }
+fn write_instances(
+    scene: &Scene,
+    path_buffers: &mut PathBuffers,
+    writer: &mut InstanceBufferWriter,
+) -> Result<InstanceBindings> {
+    path_buffers.fill(&scene.paths);
     Ok(InstanceBindings {
         quads: writer.write(&scene.quads)?,
-        path_tiles: writer.write(&path_tiles)?,
-        path_curves: writer.write(&path_curves)?,
-        path_paints: writer.write(&path_paints)?,
+        path_tiles: writer.write(path_buffers.tiles())?,
+        path_curves: writer.write(path_buffers.curves())?,
+        path_paints: writer.write(path_buffers.paints())?,
         shadows: writer.write(&scene.shadows)?,
         hairlines: writer.write(&scene.hairlines)?,
         underlines: writer.write(&scene.underlines)?,
