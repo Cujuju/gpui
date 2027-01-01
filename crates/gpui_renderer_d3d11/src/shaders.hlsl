@@ -1434,13 +1434,15 @@ SubpixelSpriteFragmentOutput subpixel_sprite_fragment(MonochromeSpriteFragmentIn
 
 struct PolychromeSprite {
     uint order;
-    uint pad;
+    float coarser_weight;
     AtlasTile tile;
     uint grayscale;
     float opacity;
     Bounds bounds;
     Bounds content_mask;
     Corners corner_radii;
+    // The next smaller mip level, in texels of the same texture.
+    Bounds coarser_bounds;
 };
 
 struct PolychromeSpriteFragmentInput {
@@ -1449,6 +1451,9 @@ struct PolychromeSpriteFragmentInput {
     float2 tile_position: POSITION;
     nointerpolation float opacity: TEXCOORD1;
     nointerpolation float4 tile_texel_centers: TEXCOORD2;
+    float2 coarser_position: TEXCOORD3;
+    nointerpolation float4 coarser_texel_centers: TEXCOORD4;
+    nointerpolation float coarser_weight: TEXCOORD5;
 };
 
 StructuredBuffer<PolychromeSprite> poly_sprites: register(t1);
@@ -1468,6 +1473,15 @@ PolychromeSpriteFragmentInput polychrome_sprite_vertex(uint vertex_id: SV_Vertex
     output.sprite_id = sprite_id | (simple ? SIMPLE_PRIMITIVE_FLAG : 0u);
     output.opacity = sprite.opacity;
     output.tile_texel_centers = tile_texel_centers(sprite.tile);
+
+    float2 atlas_size;
+    t_sprite.GetDimensions(atlas_size.x, atlas_size.y);
+    float2 coarser_origin = sprite.coarser_bounds.origin;
+    float2 coarser_size = sprite.coarser_bounds.size;
+    output.coarser_position = (coarser_origin + vertex.unit_vertex * coarser_size) / atlas_size;
+    output.coarser_texel_centers =
+        float4(coarser_origin + 0.5, coarser_origin + coarser_size - 0.5) / atlas_size.xyxy;
+    output.coarser_weight = sprite.coarser_weight;
     return output;
 }
 
@@ -1476,6 +1490,13 @@ float4 polychrome_sprite_fragment(PolychromeSpriteFragmentInput input): SV_Targe
     float2 tile_position = clamp(
         input.tile_position, input.tile_texel_centers.xy, input.tile_texel_centers.zw);
     float4 color = t_sprite.Sample(s_sprite, tile_position);
+    if (input.coarser_weight > 0.0) {
+        float2 coarser_position = clamp(input.coarser_position,
+            input.coarser_texel_centers.xy, input.coarser_texel_centers.zw);
+        // Each level is a region of a texture without mip levels of its own.
+        float4 coarser = t_sprite.SampleLevel(s_sprite, coarser_position, 0.0);
+        color = lerp(color, coarser, input.coarser_weight);
+    }
     if ((input.sprite_id & SIMPLE_PRIMITIVE_FLAG) != 0u) {
         return float4(color.rgb, color.a * input.opacity);
     }

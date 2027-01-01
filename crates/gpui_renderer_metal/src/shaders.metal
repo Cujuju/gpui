@@ -773,6 +773,9 @@ struct PolychromeSpriteFragmentInput {
   uint sprite_id [[flat]];
   float opacity [[flat]];
   float4 tile_texel_centers [[flat]];
+  float2 coarser_position;
+  float4 coarser_texel_centers [[flat]];
+  float coarser_weight [[flat]];
 };
 
 vertex PolychromeSpriteFragmentInput polychrome_sprite_vertex(
@@ -792,12 +795,22 @@ vertex PolychromeSpriteFragmentInput polychrome_sprite_vertex(
       to_tile_position(clipped.unit_vertex, sprite.tile, atlas_size);
   bool simple =
       !has_rounded_corners(sprite.corner_radii) && sprite.grayscale == 0u;
+  float2 texture_size =
+      float2((float)atlas_size->width, (float)atlas_size->height);
+  float2 coarser_origin =
+      float2(sprite.coarser_bounds.origin.x, sprite.coarser_bounds.origin.y);
+  float2 coarser_size = float2(sprite.coarser_bounds.size.width,
+                               sprite.coarser_bounds.size.height);
   return PolychromeSpriteFragmentInput{
       device_position,
       tile_position,
       sprite_id | (simple ? SIMPLE_PRIMITIVE_FLAG : 0u),
       sprite.opacity,
-      tile_texel_centers(sprite.tile, atlas_size)};
+      tile_texel_centers(sprite.tile, atlas_size),
+      (coarser_origin + clipped.unit_vertex * coarser_size) / texture_size,
+      float4(coarser_origin + 0.5, coarser_origin + coarser_size - 0.5) /
+          texture_size.xyxy,
+      sprite.coarser_weight};
 }
 
 fragment float4 polychrome_sprite_fragment(
@@ -810,6 +823,15 @@ fragment float4 polychrome_sprite_fragment(
   float2 tile_position = clamp(input.tile_position, input.tile_texel_centers.xy,
                                input.tile_texel_centers.zw);
   float4 color = atlas_texture.sample(atlas_texture_sampler, tile_position);
+  if (input.coarser_weight > 0.0) {
+    float2 coarser_position =
+        clamp(input.coarser_position, input.coarser_texel_centers.xy,
+              input.coarser_texel_centers.zw);
+    // Each level is a region of a texture without mip levels of its own.
+    float4 coarser =
+        atlas_texture.sample(atlas_texture_sampler, coarser_position, level(0));
+    color = mix(color, coarser, input.coarser_weight);
+  }
   if ((input.sprite_id & SIMPLE_PRIMITIVE_FLAG) != 0u) {
     return float4(color.rgb, color.a * input.opacity);
   }

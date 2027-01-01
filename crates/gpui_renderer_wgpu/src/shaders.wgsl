@@ -1530,13 +1530,15 @@ fn fs_mono_sprite(input: MonoSpriteVarying) -> @location(0) vec4<f32> {
 
 struct PolychromeSprite {
     order: u32,
-    pad: u32,
+    coarser_weight: f32,
     tile: AtlasTile,
     grayscale: u32,
     opacity: f32,
     bounds: Bounds,
     content_mask: Bounds,
     corner_radii: Corners,
+    // The next smaller mip level, in texels of the same texture.
+    coarser_bounds: Bounds,
 }
 
 
@@ -1552,6 +1554,9 @@ struct PolySpriteVarying {
     @location(4) @interpolate(flat) bounds: vec4<f32>,
     @location(5) @interpolate(flat) corner_radii: vec4<f32>,
     @location(6) @interpolate(flat) grayscale: u32,
+    @location(7) coarser_position: vec2<f32>,
+    @location(8) @interpolate(flat) coarser_texel_centers: vec4<f32>,
+    @location(9) @interpolate(flat) coarser_weight: f32,
 }
 
 // The texture coordinates of the centers of a tile's first and last texels. Sampling between
@@ -1579,6 +1584,13 @@ fn vs_poly_sprite(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index
     out.bounds = vec4<f32>(sprite.bounds.origin, sprite.bounds.size);
     out.corner_radii = corners_to_vec4(sprite.corner_radii);
     out.grayscale = sprite.grayscale;
+
+    let atlas_size = vec2<f32>(textureDimensions(t_sprite, 0));
+    let coarser = sprite.coarser_bounds;
+    out.coarser_position = (coarser.origin + clipped.unit_vertex * coarser.size) / atlas_size;
+    out.coarser_texel_centers =
+        vec4<f32>(coarser.origin + 0.5, coarser.origin + coarser.size - 0.5) / atlas_size.xyxy;
+    out.coarser_weight = sprite.coarser_weight;
     return out;
 }
 
@@ -1588,6 +1600,13 @@ fn fs_poly_sprite(input: PolySpriteVarying) -> @location(0) vec4<f32> {
     let tile_position = clamp(
         input.tile_position, input.tile_texel_centers.xy, input.tile_texel_centers.zw);
     var color = textureSample(t_sprite, s_sprite, tile_position);
+    if (input.coarser_weight > 0.0) {
+        let coarser_position = clamp(input.coarser_position,
+            input.coarser_texel_centers.xy, input.coarser_texel_centers.zw);
+        // Each level is a region of a texture without mip levels of its own.
+        let coarser = textureSampleLevel(t_sprite, s_sprite, coarser_position, 0.0);
+        color = mix(color, coarser, input.coarser_weight);
+    }
     if ((input.sprite_id & SIMPLE_PRIMITIVE_FLAG) != 0u) {
         return blend_color(color, input.opacity);
     }
