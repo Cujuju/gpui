@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     AtlasTextureId, AtlasTile, Background, Bounds, Corners, Edges, Hsla, Path, PathCurve, PathTile,
     Pixels, Point, ScaledPixels, SurfaceSource, TimedTransformation, TransformationMatrix,
-    path::PathTiles,
+    path::{PathMemory, PathTiles},
 };
 use smallvec::SmallVec;
 use std::{
@@ -1368,8 +1368,19 @@ impl PaintedPath {
         content_mask: ContentMask<Pixels>,
         color: Background,
     ) -> Self {
+        Self::in_memory(path, scale_factor, content_mask, color, &Arc::default())
+    }
+
+    /// Takes the memory for new tiles from `memory`, and returns it there.
+    pub(crate) fn in_memory(
+        path: Path,
+        scale_factor: f32,
+        content_mask: ContentMask<Pixels>,
+        color: Background,
+        memory: &Arc<PathMemory>,
+    ) -> Self {
         let content_mask = content_mask.scale(scale_factor);
-        let tiles = path.bin(scale_factor);
+        let tiles = path.bin(scale_factor, memory);
         let paint = PathPaint {
             bounds: tiles.bounds(),
             content_mask,

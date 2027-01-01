@@ -49,6 +49,7 @@ use crate::{
     arena::Arena,
     element::PathHash,
     key_dispatch::{DispatchNodeId, DispatchTree, Replay},
+    path::PathMemory,
     point,
     prelude::*,
     px, rems,
@@ -1312,6 +1313,7 @@ pub struct Window {
     focused_text_input: Option<FocusId>,
     image_cache_stack: Vec<AnyImageCache>,
     pub(crate) rendered_frame: Frame,
+    pub(crate) path_memory: Arc<PathMemory>,
     freed_records: FreedRecords,
     next_hitbox_id: HitboxId,
     native_views: Vec<std::rc::Weak<NativeViewState>>,
@@ -2483,6 +2485,7 @@ impl Window {
             last_text_input_configuration: None,
             focused_text_input: None,
             rendered_frame: Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone())),
+            path_memory: Arc::default(),
             freed_records: FreedRecords::default(),
             next_frame_callbacks,
             next_hitbox_id: HitboxId::FIRST,
@@ -4019,6 +4022,7 @@ impl Window {
                 scale_factor,
             );
         }
+        self.path_memory.finish_frame();
         self.rendered_frame.scene.finish();
         self.rendered_frame
             .records
@@ -5422,11 +5426,12 @@ impl Window {
         let content_mask = self.content_mask();
         let opacity = self.element_opacity();
         let color: Background = color.into();
-        self.rendered_frame.insert_primitive(PaintedPath::new(
+        self.rendered_frame.insert_primitive(PaintedPath::in_memory(
             path,
             scale_factor,
             content_mask,
             color.opacity(opacity),
+            &self.path_memory,
         ));
     }
 
@@ -8363,6 +8368,7 @@ impl Window {
 
         self.layout_engine.as_mut().unwrap().clear();
         self.text_system().finish_frame();
+        self.path_memory.finish_frame();
         self.rendered_frame.scene.finish();
         self.rendered_frame
             .records
