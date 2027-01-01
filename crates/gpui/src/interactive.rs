@@ -697,8 +697,7 @@ impl Default for ScrollDelta {
 }
 
 /// A pinch gesture event from the platform, generated when the user performs
-/// a pinch-to-zoom gesture (typically on a trackpad).
-///
+/// a pinch-to-zoom gesture on a trackpad, or recognized from two touches.
 #[derive(Clone, Debug, Default)]
 pub struct PinchEvent {
     /// The position of the pinch center on the window.
@@ -707,6 +706,9 @@ pub struct PinchEvent {
     /// The zoom delta for this event.
     /// Positive values indicate zooming in, negative values indicate zooming out.
     /// For example, 0.1 represents a 10% zoom increase.
+    ///
+    /// Recognized touches always count from the previous event, so the scales
+    /// `1 + delta` multiply up to the scale of the whole gesture.
     pub delta: f32,
 
     /// The modifiers that were held down during the pinch gesture.
