@@ -452,6 +452,25 @@ impl FrameRecords {
         prev_root
     }
 
+    /// Drops what was painted into the records under `prev_root` that this frame doesn't reuse, so
+    /// that new paths find the memory of the ones they replace. Called after prepaint, which
+    /// decides what is reused. [`Self::finish_frame`] frees the records themselves.
+    pub(crate) fn drop_replaced_paint(&mut self, prev_root: FrameRecordId) {
+        self.sweep_stack.clear();
+        self.sweep_stack.push((prev_root, false));
+        while let Some((id, _)) = self.sweep_stack.pop() {
+            if let Some(record) = self.records.get_mut(id)
+                && record.last_used_frame != self.frame_generation
+            {
+                record.painted = false;
+                record.paint_operations.clear();
+                let children = record.prepaint_children.iter();
+                self.sweep_stack
+                    .extend(children.map(|child| (child.record, false)));
+            }
+        }
+    }
+
     /// Sweeps `prev_root`, freeing every record that was not stamped with the current frame's
     /// generation, clearing stale paint output on reused-but-unpainted (hidden) subtrees,
     /// and stopping immediately at reused painted subtrees.

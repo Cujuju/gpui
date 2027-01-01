@@ -14,6 +14,8 @@ struct ViewRecording {
     cache_key: ViewCacheKey,
     /// Reads from both phases, restored during prepaint replay so the window stays subscribed.
     accessed_entities: FxHashSet<EntityId>,
+    /// Recorded while accessibility was active, without adding anything to its tree.
+    a11y_silent: bool,
 }
 
 #[derive(PartialEq)]
@@ -59,13 +61,14 @@ impl Window {
                     && window.outer_groups_match(recording.record)
                     && !window.dirty_views.contains(&entity_id)
                     && !window.refreshing
-                    && !window.is_a11y_active()
+                    && (recording.a11y_silent || !window.is_a11y_active())
                 {
                     window.reuse_prepaint_record(recording.record);
                     cx.replay_accessed_entities(&recording.accessed_entities);
                     return None;
                 }
 
+                let a11y_reports = window.a11y.reports();
                 let layout_start = window.text_system.layout_index();
                 let (record, (element, accessed_entities)) = window.record_prepaint(|window| {
                     cx.detect_accessed_entities(|cx| {
@@ -90,6 +93,7 @@ impl Window {
                     paint_layouts: (0, LineLayoutIndex::default()..LineLayoutIndex::default()),
                     cache_key,
                     accessed_entities,
+                    a11y_silent: window.a11y.is_silent_since(a11y_reports),
                 });
                 Some(element)
             })
@@ -121,6 +125,7 @@ impl Window {
                     // known until prepaint finishes. Keep the opacity that actually produced the
                     // output and schedule a correction if replay used a different opacity.
                     if let Some(element) = element {
+                        let a11y_reports = window.a11y.reports();
                         let layout_start = window.text_system.layout_index();
                         let accessed_entities = window.record_paint(recording.record, |window| {
                             let ((), accessed_entities) =
@@ -133,6 +138,7 @@ impl Window {
                             layout_start..window.text_system.layout_index(),
                         );
                         recording.cache_key.opacity_bits = opacity_bits;
+                        recording.a11y_silent &= window.a11y.is_silent_since(a11y_reports);
                     } else {
                         window.reuse_paint_record(
                             recording.record,

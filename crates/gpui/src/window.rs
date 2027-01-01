@@ -3975,7 +3975,7 @@ impl Window {
         } else if self.sprite_atlas.take_glyphs_invalidated() {
             self.glyph_cache.clear();
         }
-        self.draw_roots(cx);
+        self.draw_roots(prev_root, cx);
 
         self.sweep_freed_records(prev_root);
 
@@ -4213,7 +4213,7 @@ impl Window {
         self.refresh();
     }
 
-    fn draw_roots(&mut self, cx: &mut App) {
+    fn draw_roots(&mut self, prev_root: FrameRecordId, cx: &mut App) {
         self.invalidator.set_phase(DrawPhase::Prepaint);
         self.tooltip_bounds.take();
 
@@ -4296,6 +4296,7 @@ impl Window {
         let paint_start = self.window_profiler.now();
         self.invalidator.set_phase(DrawPhase::Paint);
         self.rendered_frame.scene.clear();
+        self.rendered_frame.records.drop_replaced_paint(prev_root);
         root_element.paint(self, cx);
 
         #[cfg(any(feature = "inspector", debug_assertions))]
@@ -5150,6 +5151,8 @@ impl Window {
             accessed_entities: FxHashSet::default(),
         });
         self.rendered_frame.records.push_deferred_draw(draw_id);
+        // It is drawn after the view that holds it, so what it reports is not known here.
+        self.a11y.note_report();
         self.rendered_frame.active_deferred_draws.push(draw_id);
     }
 
@@ -13468,11 +13471,82 @@ mod tests {
             .clone()
             .unwrap()
             .update(cx, |_, cx| cx.notify());
-        cx.run_until_parked();
+        cx.run_frame();
         assert_eq!(
             cx.update(|window, _| window.last_a11y_tree_update().unwrap().nodes.len()),
             initial_count
         );
+    }
+
+    /// Renders a cached child under a cached parent with accessibility active, redraws the parent,
+    /// and returns how often the child rendered for that, with the tree sizes before and after.
+    fn redraw_around_cached_child(
+        cx: &mut TestAppContext,
+        child: impl Fn() -> crate::AnyElement + 'static,
+    ) -> (usize, usize, usize) {
+        let parent_holder: Rc<RefCell<Option<crate::Entity<FnView>>>> = Rc::default();
+        let renders = Rc::new(Cell::new(0));
+        let parent_renders = Rc::new(Cell::new(0));
+        let (_, ref mut cx) = cx.add_window_view({
+            let (parent_holder, renders) = (parent_holder.clone(), renders.clone());
+            let parent_renders = parent_renders.clone();
+            move |_, cx| {
+                let child = fn_view(cx, move |_, _| {
+                    renders.set(renders.get() + 1);
+                    child()
+                });
+                let parent = fn_view(cx, move |_, _| {
+                    parent_renders.set(parent_renders.get() + 1);
+                    div()
+                        .size(px(40.))
+                        .child(cached_box(&child, 20.))
+                        .into_any_element()
+                });
+                *parent_holder.borrow_mut() = Some(parent.clone());
+                FnView(Box::new(move |_, _| cached_box(&parent, 40.)))
+            }
+        });
+        let nodes = |cx: &mut crate::VisualTestContext| {
+            cx.update(|window, _| window.last_a11y_tree_update().unwrap().nodes.len())
+        };
+        cx.simulate_accessibility_activation();
+        cx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+        let (renders_before, nodes_before) = (renders.get(), nodes(cx));
+        let parent_renders_before = parent_renders.get();
+        let parent = parent_holder.borrow().clone().unwrap();
+        parent.update(cx, |_, cx| cx.notify());
+        cx.run_frame();
+        assert_eq!(parent_renders.get(), parent_renders_before + 1);
+        (renders.get() - renders_before, nodes_before, nodes(cx))
+    }
+
+    #[gpui::test]
+    fn cached_view_without_a11y_nodes_is_reused_when_active(cx: &mut TestAppContext) {
+        let (renders, before, after) =
+            redraw_around_cached_child(cx, || div().size(px(20.)).into_any_element());
+        assert_eq!(renders, 0);
+        assert_eq!(before, after);
+    }
+
+    #[gpui::test]
+    fn cached_view_with_a_deferred_a11y_node_keeps_it_when_active(cx: &mut TestAppContext) {
+        let (renders, before, after) = redraw_around_cached_child(cx, || {
+            let button = div()
+                .id("deferred-btn")
+                .size(px(10.))
+                .role(accesskit::Role::Button)
+                .aria_label("Save");
+            div()
+                .size(px(20.))
+                .child(crate::deferred(button))
+                .into_any_element()
+        });
+        assert_eq!(renders, 1);
+        assert!(before >= 2);
+        assert_eq!(before, after);
     }
 
     #[gpui::test]

@@ -1,11 +1,12 @@
 use super::{PERIOD_FRAMES, PathMemory};
 use crate::{
-    ContentMask, PaintedPath, Path, PathBuffers, PathBuilder, PathStyle, Pixels, Point,
-    StrokeOptions, TestAppContext, black, canvas, point, px, size,
+    AppContext as _, ContentMask, Context, Entity, IntoElement, PaintedPath, Path, PathBuffers,
+    PathBuilder, PathStyle, Pixels, Point, Render, StrokeOptions, StyleRefinement, Styled as _,
+    TestAppContext, Window, black, canvas, point, px, size,
 };
 use lyon_path::LineJoin;
 use rand::{Rng, SeedableRng, rngs::StdRng};
-use std::sync::Arc;
+use std::{cell::Cell, rc::Rc, sync::Arc};
 
 const SEED: u64 = 338;
 const FRAMES: usize = 400;
@@ -143,4 +144,58 @@ fn closing_charts_releases_their_memory(cx: &mut TestAppContext) {
         draw(1, false);
     }
     assert_eq!(draw(1, false), (0, 0));
+}
+
+/// Paints another line each time, and notes whether its curves went into a spare buffer.
+struct Line {
+    frame: usize,
+    recycled: Rc<Cell<bool>>,
+}
+
+impl Render for Line {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        self.frame += 1;
+        let (path, recycled) = (chart_line(0, self.frame), self.recycled.clone());
+        canvas(
+            |_, _, _| {},
+            move |_, _, window, _| {
+                let buffers = |window: &Window| window.path_memory.0.lock().buffers.len();
+                let before = buffers(window);
+                window.paint_path(path, black());
+                recycled.set(buffers(window) < before);
+            },
+        )
+        .size_full()
+    }
+}
+
+struct Cached(Entity<Line>);
+
+impl Render for Cached {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let style = StyleRefinement::default().size_full();
+        self.0.clone().cached(style)
+    }
+}
+
+#[gpui::test]
+fn a_cached_view_paints_into_the_memory_of_its_last_recording(cx: &mut TestAppContext) {
+    let recycled = Rc::new(Cell::new(false));
+    let (root, ref mut cx) = cx.add_window_view(|_, cx| {
+        let recycled = recycled.clone();
+        Cached(cx.new(|_| Line { frame: 0, recycled }))
+    });
+    let line = root.read_with(cx, |root, _| root.0.clone());
+    let before = line.read_with(cx, |line, _| line.frame);
+    for replayed in [false, true] {
+        if replayed {
+            root.update(cx, |_, cx| cx.notify());
+            cx.run_frame();
+        }
+        recycled.set(false);
+        line.update(cx, |_, cx| cx.notify());
+        cx.run_frame();
+        assert!(recycled.get(), "replayed before: {replayed}");
+    }
+    assert_eq!(line.read_with(cx, |line, _| line.frame), before + 2);
 }
