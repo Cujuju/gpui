@@ -149,6 +149,11 @@ pub(crate) struct A11y {
     /// At the end of the frame, we re-call [`Self::sync_active_flag`] to
     /// determine whether we should actually send the finished [`TreeUpdate`].
     active_this_frame: bool,
+    /// Counts everything reported to this type, across frames and never reset.
+    ///
+    /// The tree is built anew each frame, so output that reported something
+    /// must not be replayed: its nodes would be missing. See [`Self::is_silent_since`].
+    reports: u64,
     pub(crate) nodes: A11yNodeBuilder,
     pub(crate) focus_ids: FxHashMap<NodeId, FocusId>,
     transaction_depth: usize,
@@ -196,6 +201,7 @@ impl A11y {
             force_disabled,
             active_flag,
             active_this_frame: false,
+            reports: 0,
             nodes: A11yNodeBuilder::new(),
             focus_ids: FxHashMap::default(),
             transaction_depth: 0,
@@ -246,12 +252,28 @@ impl A11y {
         self.active_this_frame
     }
 
+    pub(super) fn reports(&self) -> u64 {
+        self.reports
+    }
+
+    /// Whether accessibility is active and nothing was reported since [`Self::reports`] returned
+    /// `reports`. While it is inactive nothing is known, because elements skip their reports.
+    pub(super) fn is_silent_since(&self, reports: u64) -> bool {
+        self.is_active() && self.reports == reports
+    }
+
+    /// Notes something that replayed output would leave out of the tree.
+    pub(super) fn note_report(&mut self) {
+        self.reports += 1;
+    }
+
     pub(crate) fn push_node(
         &mut self,
         id: NodeId,
         node: accesskit::Node,
         bounds: Bounds<Pixels>,
     ) -> bool {
+        self.note_report();
         if !self.nodes.push(id, node) {
             return false;
         }
@@ -262,6 +284,7 @@ impl A11y {
     }
 
     pub(crate) fn set_focusable(&mut self, node_id: NodeId, focus_id: FocusId) {
+        self.note_report();
         let previous = self.focus_ids.insert(node_id, focus_id);
         if self.transaction_depth > 0 {
             self.undo_log
@@ -275,6 +298,7 @@ impl A11y {
         action: Action,
         listener: A11yActionListener,
     ) {
+        self.note_report();
         self.action_listeners
             .entry(node_id)
             .or_default()
@@ -354,6 +378,7 @@ impl A11y {
     ///
     /// Must only be called once per frame.
     pub(crate) fn set_focus(&mut self, node_id: NodeId) {
+        self.note_report();
         // A focused node must have been registered as focusable this frame.
         if !self.focus_ids.contains_key(&node_id) {
             if cfg!(debug_assertions) {
@@ -380,6 +405,7 @@ impl A11y {
     }
 
     pub(crate) fn set_active_descendant(&mut self, node_id: NodeId) {
+        self.note_report();
         // The active descendant must be a descendant of the focused container,
         // not the focused node itself.
         if self.nodes.node_is_focused(node_id) {
