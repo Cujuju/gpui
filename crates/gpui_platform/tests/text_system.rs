@@ -509,6 +509,41 @@ fn proportional_wrapping_and_end_truncation_agree() -> Result<()> {
 }
 
 #[test]
+fn letter_spacing_keeps_kerning() -> Result<()> {
+    let window_text_system =
+        WindowTextSystem::new(Arc::new(TextSystem::new(text_system_with_ibm_plex()?)));
+    let spacing = px(3.);
+    let glyph_xs = |text: &'static str, letter_spacing| {
+        let run = TextRun {
+            len: text.len(),
+            font: font("IBM Plex Sans"),
+            letter_spacing,
+            ..Default::default()
+        };
+        let layout = window_text_system.layout_line(text, px(32.), &[run], None);
+        let xs = (0..=text.len())
+            .map(|index| layout.x_for_index(index))
+            .collect::<Vec<_>>();
+        xs
+    };
+
+    let kerned = glyph_xs("AVAV", Pixels::ZERO);
+    let isolated = glyph_xs("A", Pixels::ZERO)[1];
+    assert!(kerned[1] < isolated, "the font should kern AV: {kerned:?}");
+
+    let spaced = glyph_xs("AVAV", spacing);
+    for (index, (spaced, kerned)) in spaced.iter().zip(&kerned).enumerate() {
+        let gaps = index.min("AVAV".len() - 1);
+        let expected = *kerned + spacing * gaps;
+        assert!(
+            (*spaced - expected).abs() < px(0.01),
+            "{index}: {spaced:?} != {expected:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn layout_line_with_mixed_direction_paragraphs() -> Result<()> {
     let text_system = text_system_with_ibm_plex()?;
 

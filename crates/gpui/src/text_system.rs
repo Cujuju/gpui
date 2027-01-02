@@ -1,6 +1,7 @@
 mod font_face_info;
 mod font_fallbacks;
 mod font_features;
+mod letter_spacing;
 mod line;
 mod line_layout;
 mod line_wrapper;
@@ -12,6 +13,7 @@ pub use line::*;
 pub use line_layout::*;
 pub use line_wrapper::*;
 
+use letter_spacing::LetterSpacingRuns;
 use refineable::Refineable;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -964,6 +966,7 @@ impl WindowTextSystem {
 
         let mut process_line = |line_text: SharedString, line_start, line_end| {
             font_runs.clear();
+            let mut letter_spacing = LetterSpacingRuns::default();
 
             let mut decoration_runs = <Vec<DecorationRun>>::new();
             let mut run_start = line_start;
@@ -1006,6 +1009,7 @@ impl WindowTextSystem {
                         font_id,
                     });
                 }
+                letter_spacing.push(run_len_within_line, run.letter_spacing);
 
                 // Preserve the remainder of the run for the next line
                 run.len -= run_len_within_line;
@@ -1015,9 +1019,13 @@ impl WindowTextSystem {
                 run_start += run_len_within_line;
             }
 
+            let line_runs = LineRuns {
+                fonts: &font_runs,
+                letter_spacing: letter_spacing.as_slice(),
+            };
             let layout = self
                 .line_layout_cache
-                .layout_wrapped_line(&line_text, font_size, &font_runs, wrap_width, remaining);
+                .layout_wrapped_line(&line_text, font_size, line_runs, wrap_width, remaining);
             remaining = remaining.map(|rows| rows - layout.row_count());
 
             lines.push(WrappedLine {
@@ -1063,6 +1071,8 @@ impl WindowTextSystem {
     /// Subsets of the line can be styled independently with the `runs` parameter.
     /// Generally, you should prefer to use [`Self::shape_line`] instead, which
     /// can be painted directly.
+    ///
+    /// `force_width` places glyphs on a grid, so it overrides the runs' letter spacing.
     pub fn layout_line<Text>(
         &self,
         text: Text,
@@ -1075,9 +1085,19 @@ impl WindowTextSystem {
         SharedString: From<Text>,
     {
         let font_runs = self.font_runs(runs);
+        let mut letter_spacing = LetterSpacingRuns::default();
+        if force_width.is_none() {
+            for run in runs {
+                letter_spacing.push(run.len, run.letter_spacing);
+            }
+        }
+        let line_runs = LineRuns {
+            fonts: &font_runs,
+            letter_spacing: letter_spacing.as_slice(),
+        };
         let layout = self
             .line_layout_cache
-            .layout_line(text, font_size, &font_runs, force_width);
+            .layout_line(text, font_size, line_runs, force_width);
         self.font_runs_buffer.set(font_runs);
         layout
     }
@@ -1119,6 +1139,10 @@ impl WindowTextSystem {
     }
 
     fn single_char_width(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> Pixels {
+        let runs = LineRuns {
+            fonts: runs,
+            letter_spacing: &[],
+        };
         self.line_layout_cache
             .layout_line(text, font_size, runs, None)
             .width
@@ -1349,6 +1373,9 @@ pub struct TextRun {
     pub underline: Option<UnderlineStyle>,
     /// The strikethrough style (if any)
     pub strikethrough: Option<StrikethroughStyle>,
+    /// The space to add after each cluster of this run, except the last on a row.
+    /// See [`TextStyle::letter_spacing`](crate::TextStyle::letter_spacing).
+    pub letter_spacing: Pixels,
 }
 
 #[cfg(all(target_os = "macos", test))]

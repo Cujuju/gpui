@@ -371,9 +371,7 @@ fn paint(rectangle: &Rectangle, window: &mut Window, cx: &mut App) {
                 len: text.len(),
                 font: window.text_style().font(),
                 color: rectangle.color,
-                background_color: None,
-                underline: None,
-                strikethrough: None,
+                ..Default::default()
             };
             let line = window
                 .text_system()
