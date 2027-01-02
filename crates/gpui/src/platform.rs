@@ -1470,6 +1470,10 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn create_shared_texture(&self, _size: Size<DevicePixels>) -> Result<SharedTexture> {
         anyhow::bail!("shared textures are unsupported on this platform")
     }
+    /// Whether this window's renderer can rasterize and composite [`crate::CachedLayer`] surfaces.
+    fn supports_cached_layers(&self) -> bool {
+        false
+    }
 
     fn show_window_menu(&self, _position: Point<Pixels>) {}
     fn window_controls(&self) -> WindowControls {
@@ -1723,6 +1727,11 @@ pub trait PlatformHeadlessRenderer {
 
     /// Returns the sprite atlas used by this renderer.
     fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas>;
+
+    /// Whether this renderer can rasterize and composite [`crate::CachedLayer`] surfaces.
+    fn supports_cached_layers(&self) -> bool {
+        false
+    }
 
     /// Waits for frames submitted by [`Self::render_scene`] since the last call to
     /// finish, then returns their GPU statistics. Fails with [`GpuStatsUnsupported`]

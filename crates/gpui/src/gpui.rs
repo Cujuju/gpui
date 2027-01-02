@@ -179,7 +179,7 @@ pub use element::{
 pub use elements::{__hash_text_macro_location_unstable_do_not_use, InteractiveTextState};
 pub use elements::{
     Anchored, AnchoredFitMode, AnchoredPositionMode, AnchoredState, Animation, AnimationElement,
-    AnimationExt, Canvas, ContainerQuery, Deferred, DeferredScrollToItem, Div, DivFrameState,
+    AnimationExt, CachedLayer, CachedLayerId, Canvas, ContainerQuery, Deferred, DeferredScrollToItem, Div, DivFrameState,
     DivInspectorState, DragMoveEvent, ElementClickedState, ElementHoverState, FollowMode,
     HoverListenerMode, ImageCacheElement, ImageStyle, Img, ImgLayoutState, InteractiveElement,
     InteractiveElementState, InteractiveText, Interactivity, ItemSize, LOADING_DELAY, List,

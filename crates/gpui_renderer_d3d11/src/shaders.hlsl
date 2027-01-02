@@ -5,7 +5,7 @@ cbuffer GlobalParams: register(b0) {
     float subpixel_enhanced_contrast;
     uint is_bgr;
     float depth_scale;
-    uint2 global_pad;
+    float2 global_viewport_origin;
 };
 
 cbuffer BatchParams: register(b1) {
@@ -99,8 +99,12 @@ static const float3 GRAYSCALE_FACTORS = float3(0.2126f, 0.7152f, 0.0722f);
 
 static const uint SIMPLE_PRIMITIVE_FLAG = 1u << 31;
 
+float2 window_position(float4 sv_pos) {
+    return sv_pos.xy + global_viewport_origin;
+}
+
 float4 to_device_position_impl(float2 position) {
-    float2 device_position = position / global_viewport_size * float2(2.0, -2.0) + float2(-1.0, 1.0);
+    float2 device_position = (position - global_viewport_origin) / global_viewport_size * float2(2.0, -2.0) + float2(-1.0, 1.0);
     return float4(device_position, 0., 1.);
 }
 
@@ -278,8 +282,7 @@ float4 to_device_position_transformed(float2 unit_vertex, Bounds bounds,
                                       TransformationMatrix transformation) {
     float2 position = unit_vertex * bounds.size + bounds.origin;
     float2 transformed = mul(position, transformation.rotation_scale) + transformation.translation;
-    float2 device_position = transformed / global_viewport_size * float2(2.0, -2.0) + float2(-1.0, 1.0);
-    return float4(device_position, 0.0, 1.0);
+    return to_device_position_impl(transformed);
 }
 
 // Implementation of quad signed distance field
@@ -544,13 +547,14 @@ float4 quad_fragment(QuadFragmentInput input): SV_Target {
     }
 
     Quad quad = quads[input.quad_id];
+    float2 frag_pos = window_position(input.position);
     float4 background =
-        background_color(input.background, quad.background, quad.bounds, input.position.xy);
+        background_color(input.background, quad.background, quad.bounds, frag_pos);
     bool unrounded = !has_rounded_corners(quad.corner_radii);
 
     float2 size = quad.bounds.size;
     float2 half_size = size / 2.;
-    float2 the_point = input.position.xy - quad.bounds.origin;
+    float2 the_point = frag_pos - quad.bounds.origin;
     float2 center_to_point = the_point - half_size;
 
     // Signed distance field threshold for inclusion of pixels. 0.5 is the
@@ -965,21 +969,22 @@ ShadowFragmentInput shadow_vertex(uint vertex_id: SV_VertexID, uint instance_id:
 
 float4 shadow_fragment(ShadowFragmentInput input): SV_TARGET {
     Shadow shadow = shadows[input.shadow_id];
+    float2 frag_pos = window_position(input.position);
 
     float alpha;
     if (shadow.blur_radius == 0.) {
-        float distance = quad_sdf(input.position.xy, shadow.shape_bounds, shadow.shape_corner_radii);
+        float distance = quad_sdf(frag_pos, shadow.shape_bounds, shadow.shape_corner_radii);
         alpha = saturate(0.5 - distance);
     } else {
         float2 center = shadow.shape_bounds.origin + shadow.shape_bounds.size / 2.;
-        alpha = blurred_rounded_rect(input.position.xy - center, input.blur);
+        alpha = blurred_rounded_rect(frag_pos - center, input.blur);
     }
 
     if (shadow.inset != 0u) {
         // The inset shadow is the complement of the (blurred) hole rect, clipped to the element.
         // `saturate(0.5 - d)` gives a 1-pixel antialiased edge: d <= -0.5 -> 1, d >= 0.5 -> 0.
         alpha = 1.0 - alpha;
-        float element_distance = quad_sdf(input.position.xy, shadow.bounds, shadow.corner_radii);
+        float element_distance = quad_sdf(frag_pos, shadow.bounds, shadow.corner_radii);
         alpha *= saturate(0.5 - element_distance);
     }
 
@@ -1127,7 +1132,8 @@ float backdrop_correction(float2 endpoint, float step, float2 reference, float2 
 }
 
 float4 path_tile_fragment(PathTileFragmentInput input): SV_Target {
-    float2 center = floor(input.position.xy) + 0.5;
+    float2 frag_pos = window_position(input.position);
+    float2 center = floor(frag_pos) + 0.5;
     if (input.background.tag == 0u
         && (any(center < input.curve_box.xy) || any(center > input.curve_box.zw))) {
         return input.background.color0;
@@ -1156,7 +1162,7 @@ float4 path_tile_fragment(PathTileFragmentInput input): SV_Target {
     }
 
     float4 color =
-        background_color(input.background, paint.color, paint.bounds, input.position.xy);
+        background_color(input.background, paint.color, paint.bounds, frag_pos);
     return float4(color.rgb, color.a * coverage);
 }
 
@@ -1210,7 +1216,7 @@ HairlineFragmentInput hairline_vertex(uint vertex_id: SV_VertexID, uint instance
 
 float4 hairline_fragment(HairlineFragmentInput input): SV_Target {
     Hairline hairline = hairlines[input.hairline_id];
-    float2 position = input.position.xy;
+    float2 position = window_position(input.position);
     float2 mask_corner = hairline.content_mask.origin + hairline.content_mask.size;
     if (any(position < hairline.content_mask.origin) || any(position >= mask_corner)) {
         return 0.0;
@@ -1277,7 +1283,7 @@ float4 underline_fragment(UnderlineFragmentInput input): SV_Target {
     float half_thickness = underline.thickness * 0.5;
     float2 origin = underline.bounds.origin;
 
-    float2 st = ((input.position.xy - origin) / underline.bounds.size.y) - float2(0., 0.5);
+    float2 st = ((window_position(input.position) - origin) / underline.bounds.size.y) - float2(0., 0.5);
     float frequency = (M_PI_F * WAVE_FREQUENCY * underline.wave_thickness) / underline.bounds.size.y;
     float amplitude = (underline.wave_thickness * WAVE_HEIGHT_RATIO) / underline.bounds.size.y;
 
@@ -1484,7 +1490,7 @@ float4 polychrome_sprite_fragment(PolychromeSpriteFragmentInput input): SV_Targe
     if (sprite.grayscale != 0u) {
         color.rgb = dot(color.rgb, GRAYSCALE_FACTORS);
     }
-    float distance = quad_sdf(input.position.xy, sprite.bounds, sprite.corner_radii);
+    float distance = quad_sdf(window_position(input.position), sprite.bounds, sprite.corner_radii);
     color.a *= input.opacity * saturate(0.5 - distance);
     return color;
 }

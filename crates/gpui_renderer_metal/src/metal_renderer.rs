@@ -1279,8 +1279,10 @@ impl MetalRenderer {
         for (index, surface) in surfaces.iter().enumerate() {
             let image_buffer = match &surface.source {
                 gpui::SurfaceSource::Surface(image_buffer) => image_buffer,
-                // Shared textures and surface opacity are not implemented on Metal yet.
-                gpui::SurfaceSource::SharedTexture(_) => continue,
+                // Shared textures, cached layers, and surface opacity are not implemented on Metal yet.
+                gpui::SurfaceSource::SharedTexture(_) | gpui::SurfaceSource::CachedLayer(_) => {
+                    continue;
+                }
             };
             let texture_size = size(
                 DevicePixels::from(CVPixelBufferGetWidth(image_buffer) as i32),

@@ -14,19 +14,22 @@ use super::{
     tab_stop::{TabStopMap, TabStopOperation},
 };
 #[cfg(any(test, all(debug_assertions, feature = "test-support")))]
-use crate::{Bounds, Pixels};
+use crate::Pixels;
 use crate::{
-    MonochromeSprite, NativeViewId, Scene, SharedString, WindowControlArea,
+    Bounds, CachedLayer, ContentMask, DevicePixels, MonochromeSprite, NativeViewId, PaintSurface,
+    ScaledPixels, Scene, SharedString, Size, SurfaceSource, WindowControlArea,
     element::PathHash,
     key_dispatch::DispatchNodeId,
+    point,
     scene::{OpenLayer, PaintOperation, Primitive, SpriteAnimation},
+    size,
 };
 use gpui_util::collections::{FxBuildHasher, FxHashSet};
 use slotmap::{SlotMap, SparseSecondaryMap, new_key_type};
 
 type SparseMap<V> = SparseSecondaryMap<FrameRecordId, V, FxBuildHasher>;
 use smallvec::SmallVec;
-use std::{cell::Cell, mem, ops::ControlFlow, rc::Rc};
+use std::{cell::Cell, mem, ops::ControlFlow, rc::Rc, sync::Arc};
 
 new_key_type! {
     /// Generational identifier for a [`FrameRecord`] within a [`FrameRecords`] store.
@@ -150,6 +153,14 @@ pub(crate) struct FrameRecordsCheckpoint {
 
 /// Cap on pooled non-root [`FrameRecord`]s retained for buffer capacity reuse across frames.
 const MAX_RECORD_POOL: usize = 2048;
+
+/// Minimum recorded paint operations before promoting a leaf cached view into an
+/// offscreen GPU texture. Keeps small views and multi-chart grids on direct
+/// primitive replay while making dense cached views O(1) on subsequent frames.
+const CACHED_LAYER_MIN_OPERATIONS: usize = 2_048;
+
+/// Maximum width or height in device pixels for an offscreen cached layer texture.
+const MAX_CACHED_LAYER_DIMENSION: i32 = 8_192;
 
 /// All [`FrameRecord`]s alive for a window's persistent [`super::Frame`].
 pub(crate) struct FrameRecords {
@@ -959,6 +970,99 @@ impl FrameRecords {
     }
 
     // --- Flattening & tree queries ---
+
+    /// Promotes a dense leaf cached view's recorded paint operations into a single
+    /// [`SurfaceSource::CachedLayer`] primitive so subsequent frames composite one
+    /// offscreen GPU texture instead of replaying and uploading all primitives.
+    pub(crate) fn try_cache_record_as_layer(
+        &mut self,
+        id: FrameRecordId,
+        viewport: Size<DevicePixels>,
+    ) {
+        let Some(record) = self.records.get(id) else {
+            return;
+        };
+        if !record.paint_children.is_empty()
+            || record.paint_operations.len() < CACHED_LAYER_MIN_OPERATIONS
+            || viewport.width.0 <= 0
+            || viewport.height.0 <= 0
+        {
+            return;
+        }
+
+        let mut union: Option<Bounds<ScaledPixels>> = None;
+        let mut quad_count = 0usize;
+        for op in &record.paint_operations {
+            match op {
+                PaintOperation::Primitive(primitive) => {
+                    if matches!(
+                        primitive,
+                        Primitive::NativeView(_)
+                            | Primitive::SubpixelSprite(_)
+                            | Primitive::Surface(_)
+                    ) {
+                        return;
+                    }
+                    if matches!(primitive, Primitive::Quad(_)) {
+                        quad_count += 1;
+                    }
+                    let clipped = primitive.clipped_bounds();
+                    if !clipped.is_empty() {
+                        union = Some(match union {
+                            Some(bounds) => bounds.join(&clipped),
+                            None => clipped,
+                        });
+                    }
+                }
+                PaintOperation::AnimatedSprite(_, _) | PaintOperation::Child(_) => return,
+                PaintOperation::StartLayer
+                | PaintOperation::FlatLayer(_)
+                | PaintOperation::EndLayer => {}
+            }
+        }
+
+        let Some(union) = union else {
+            return;
+        };
+        let x0 = union.left().0.floor().max(0.0) as i32;
+        let y0 = union.top().0.floor().max(0.0) as i32;
+        let x1 = union.right().0.ceil().min(viewport.width.0 as f32) as i32;
+        let y1 = union.bottom().0.ceil().min(viewport.height.0 as f32) as i32;
+        let width = x1 - x0;
+        let height = y1 - y0;
+        if width <= 0
+            || height <= 0
+            || width > MAX_CACHED_LAYER_DIMENSION
+            || height > MAX_CACHED_LAYER_DIMENSION
+        {
+            return;
+        }
+
+        let mut sub_scene = Scene::default();
+        sub_scene.quads.reserve(quad_count);
+        sub_scene.replay_operations(&record.paint_operations, &mut |_, _| {});
+        sub_scene.finish();
+
+        let pixel_bounds = Bounds::new(
+            point(DevicePixels(x0), DevicePixels(y0)),
+            size(DevicePixels(width), DevicePixels(height)),
+        );
+        let scaled_bounds = Bounds::new(
+            point(ScaledPixels(x0 as f32), ScaledPixels(y0 as f32)),
+            size(ScaledPixels(width as f32), ScaledPixels(height as f32)),
+        );
+        let surface = PaintSurface {
+            order: 0,
+            bounds: scaled_bounds,
+            content_mask: ContentMask {
+                bounds: scaled_bounds,
+            },
+            opacity: 1.0,
+            source: SurfaceSource::CachedLayer(CachedLayer::new(pixel_bounds, Arc::new(sub_scene))),
+        };
+        let record = &mut self.records[id];
+        record.paint_operations = vec![PaintOperation::Primitive(Primitive::Surface(surface))];
+    }
 
     /// Streams `id`'s recorded paint operations (and nested cached children) into `scene`.
     pub(crate) fn flatten_record(&self, id: FrameRecordId, scene: &mut Scene) {

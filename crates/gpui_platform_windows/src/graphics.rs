@@ -158,4 +158,13 @@ impl GraphicsRenderer {
             }
         }
     }
+
+    pub(crate) fn supports_cached_layers(&self) -> bool {
+        match *self {
+            #[cfg(feature = "d3d11")]
+            Self::D3D11(_) => true,
+            #[cfg(test)]
+            Self::Unrendered => false,
+        }
+    }
 }

@@ -1,12 +1,72 @@
 use crate::{
-    App, Bounds, Element, ElementId, GlobalElementId, InspectorElementId, LayoutId, ObjectFit,
-    Pixels, SharedTexture, Style, StyleRefinement, Styled, Window,
+    App, Bounds, DevicePixels, Element, ElementId, GlobalElementId, InspectorElementId, LayoutId,
+    ObjectFit, Pixels, Scene, SharedTexture, Style, StyleRefinement, Styled, Window,
+};
+use std::{
+    fmt,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 use objc2_core_foundation::CFRetained;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 use objc2_core_video::{CVPixelBuffer, CVPixelBufferGetHeight, CVPixelBufferGetWidth};
 use refineable::Refineable;
+
+/// Monotonic identifier for a cached offscreen layer texture owned by a renderer.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct CachedLayerId(u64);
+
+impl CachedLayerId {
+    /// Allocates a new globally unique layer ID.
+    pub fn next() -> Self {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        Self(NEXT_ID.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+/// A pre-finished sub-scene that a renderer may rasterize once into an offscreen
+/// texture keyed by [`Self::id`] and composite as one quad on subsequent frames.
+#[derive(Clone)]
+pub struct CachedLayer {
+    /// Unique identifier for this recorded sub-scene.
+    pub id: CachedLayerId,
+    /// Exact integer device-pixel region of the window covered by this layer.
+    pub pixel_bounds: Bounds<DevicePixels>,
+    /// Pre-finished sub-scene in window coordinates, kept behind an `Arc` so
+    /// replaying it is O(1) while renderers can still rasterize on cache miss.
+    pub scene: Arc<Scene>,
+}
+
+impl CachedLayer {
+    /// Creates a new cached layer with a fresh [`CachedLayerId`].
+    pub fn new(pixel_bounds: Bounds<DevicePixels>, scene: Arc<Scene>) -> Self {
+        Self {
+            id: CachedLayerId::next(),
+            pixel_bounds,
+            scene,
+        }
+    }
+}
+
+impl fmt::Debug for CachedLayer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CachedLayer")
+            .field("id", &self.id)
+            .field("pixel_bounds", &self.pixel_bounds)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for CachedLayer {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+}
+
+impl Eq for CachedLayer {}
 
 /// A source of a surface's content.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -16,6 +76,14 @@ pub enum SurfaceSource {
     Surface(CFRetained<CVPixelBuffer>),
     /// A GPU texture shared from another device on the same adapter.
     SharedTexture(SharedTexture),
+    /// A cached sub-scene rasterized by the renderer into an offscreen texture.
+    CachedLayer(CachedLayer),
+}
+
+impl From<CachedLayer> for SurfaceSource {
+    fn from(value: CachedLayer) -> Self {
+        SurfaceSource::CachedLayer(value)
+    }
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -120,6 +188,14 @@ impl Element for Surface {
                     new_bounds.origin = window.pixel_snap_point(new_bounds.origin);
                 }
                 window.paint_surface(new_bounds, texture.clone());
+            }
+            SurfaceSource::CachedLayer(layer) => {
+                let size = layer.pixel_bounds.size.to_pixels(window.scale_factor());
+                let mut new_bounds = self.object_fit.fit(bounds, size);
+                if new_bounds.size == size {
+                    new_bounds.origin = window.pixel_snap_point(new_bounds.origin);
+                }
+                window.paint_surface(new_bounds, layer.clone());
             }
         }
     }
