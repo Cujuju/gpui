@@ -493,7 +493,13 @@ mod tests {
 
         let build_base_quads = |scene: &mut Scene| {
             // Non-zero origin (11, 7) with opaque background, translucent overlay, and rounded box.
-            scene.insert_primitive(solid_quad(11.0, 7.0, 40.0, 30.0, gpui::rgb(0x1e222d).into()));
+            scene.insert_primitive(solid_quad(
+                11.0,
+                7.0,
+                40.0,
+                30.0,
+                gpui::rgb(0x1e222d).into(),
+            ));
             scene.insert_primitive(solid_quad(
                 15.0,
                 11.0,

@@ -564,7 +564,11 @@ impl D3D11Renderer {
         self.pre_draw(&clear_color, depth_scale)?;
         self.upload_scene_buffers(scene)?;
 
-        let main_viewport = self.resources.as_ref().context("resources missing")?.viewport;
+        let main_viewport = self
+            .resources
+            .as_ref()
+            .context("resources missing")?
+            .viewport;
         let mut waited_textures = Vec::new();
         let draw_result = self
             .wait_for_shared_textures(scene, &mut waited_textures)
