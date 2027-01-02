@@ -4599,6 +4599,12 @@ impl Window {
         self.rendered_frame.records.begin_paint(id);
         let result = f(self);
         self.rendered_frame.records.end_record();
+        if self.platform_window.supports_cached_layers() {
+            let viewport = self.viewport_size.to_device_pixels(self.scale_factor);
+            self.rendered_frame
+                .records
+                .try_cache_record_as_layer(id, viewport);
+        }
         if self.rendered_frame.records.is_at_root() {
             self.rendered_frame
                 .records

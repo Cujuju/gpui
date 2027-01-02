@@ -10,13 +10,13 @@ use std::{
 
 use anyhow::{Context, Result};
 use gpui::{
-    AtlasTextureId, Bounds, ContentMask, DevicePixels, GpuSpecs, Hairline, MonochromeSprite,
-    PaintSurface, PaintedPath, PathBuffers, PathCurve, PathPaint, PathTile, PlatformAtlas,
-    PolychromeSprite, PrimitiveBatch, Quad, ScaledPixels, Scene, Shadow, SharedTexture, Size,
-    SubpixelSprite, SurfaceSource, Underline, WindowBackgroundAppearance, quad_depth,
-    quad_depth_scale,
+    AtlasTextureId, Bounds, CachedLayer, CachedLayerId, ContentMask, DevicePixels, GpuSpecs,
+    Hairline, MonochromeSprite, PaintSurface, PaintedPath, PathBuffers, PathCurve, PathPaint,
+    PathTile, PlatformAtlas, PolychromeSprite, PrimitiveBatch, Quad, ScaledPixels, Scene, Shadow,
+    SharedTexture, Size, SubpixelSprite, SurfaceSource, Underline, WindowBackgroundAppearance,
+    quad_depth, quad_depth_scale,
 };
-use gpui_util::ResultExt;
+use gpui_util::{ResultExt, collections::FxHashMap};
 #[cfg(any(test, feature = "headless-renderer"))]
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_USAGE_STAGING,
@@ -123,9 +123,26 @@ pub struct D3D11Renderer {
     /// meaning we lost all the allocated gpu textures and scene resources.
     skip_draws: bool,
 
+    cached_layers: FxHashMap<CachedLayerId, CachedLayerEntry>,
+    cached_layer_depth_stencil: Option<CachedLayerDepthStencil>,
+    cached_layer_frame: u64,
+
     /// Declared last because dropping it flushes the context, which has to happen
     /// after the fields above release their resources.
     devices: Option<DirectXRendererDevices>,
+}
+
+struct CachedLayerEntry {
+    _texture: ID3D11Texture2D,
+    srv: Option<ID3D11ShaderResourceView>,
+    last_used_frame: u64,
+}
+
+struct CachedLayerDepthStencil {
+    _texture: ID3D11Texture2D,
+    view: Option<ID3D11DepthStencilView>,
+    width: u32,
+    height: u32,
 }
 
 /// Direct3D objects
@@ -315,6 +332,9 @@ impl D3D11Renderer {
             width: 1,
             height: 1,
             skip_draws: false,
+            cached_layers: FxHashMap::default(),
+            cached_layer_depth_stencil: None,
+            cached_layer_frame: 0,
         })
     }
 
@@ -366,6 +386,31 @@ impl D3D11Renderer {
 
     fn pre_draw(&self, clear_color: &[f32; 4], depth_scale: f32) -> Result<()> {
         let resources = self.resources.as_ref().expect("resources missing");
+        self.pre_draw_target(
+            resources
+                .render_target_view
+                .as_ref()
+                .context("missing render target view")?,
+            resources
+                .depth_stencil_view
+                .as_ref()
+                .context("missing depth stencil view")?,
+            &resources.viewport,
+            [0.0, 0.0],
+            clear_color,
+            depth_scale,
+        )
+    }
+
+    fn pre_draw_target(
+        &self,
+        rtv: &ID3D11RenderTargetView,
+        dsv: &ID3D11DepthStencilView,
+        viewport: &D3D11_VIEWPORT,
+        viewport_origin: [f32; 2],
+        clear_color: &[f32; 4],
+        depth_scale: f32,
+    ) -> Result<()> {
         let device_context = &self
             .devices
             .as_ref()
@@ -382,37 +427,21 @@ impl D3D11Renderer {
             self.globals.global_params_buffer.as_ref().unwrap(),
             &[GlobalParams {
                 gamma_ratios,
-                viewport_size: [resources.viewport.Width, resources.viewport.Height],
+                viewport_size: [viewport.Width, viewport.Height],
                 grayscale_enhanced_contrast,
                 subpixel_enhanced_contrast,
                 is_bgr: is_bgr as u32,
                 depth_scale,
-                _pad: [0; 2],
+                viewport_origin,
             }],
         )?;
         unsafe {
-            device_context.ClearRenderTargetView(
-                resources
-                    .render_target_view
-                    .as_ref()
-                    .context("missing render target view")?,
-                clear_color,
-            );
-            device_context.ClearDepthStencilView(
-                resources
-                    .depth_stencil_view
-                    .as_ref()
-                    .context("missing depth stencil view")?,
-                D3D11_CLEAR_DEPTH.0,
-                0.0,
-                0,
-            );
-            device_context.OMSetRenderTargets(
-                Some(slice::from_ref(&resources.render_target_view)),
-                resources.depth_stencil_view.as_ref(),
-            );
+            device_context.ClearRenderTargetView(rtv, clear_color);
+            device_context.ClearDepthStencilView(dsv, D3D11_CLEAR_DEPTH.0, 0.0, 0);
+            let rtv_opt = Some(rtv.clone());
+            device_context.OMSetRenderTargets(Some(slice::from_ref(&rtv_opt)), Some(dsv));
             device_context.RSSetState(&self.globals.rasterizer);
-            device_context.RSSetViewports(Some(slice::from_ref(&resources.viewport)));
+            device_context.RSSetViewports(Some(slice::from_ref(viewport)));
             device_context
                 .VSSetConstantBuffers(0, Some(slice::from_ref(&self.globals.global_params_buffer)));
             device_context
@@ -462,6 +491,8 @@ impl D3D11Renderer {
                 .log_err();
         }
 
+        self.cached_layers.clear();
+        self.cached_layer_depth_stencil.take();
         self.resources.take();
         self.direct_composition.take();
         if let Some(devices) = self.devices.take() {
@@ -526,17 +557,144 @@ impl D3D11Renderer {
     /// [`render_to_image`](Self::render_to_image) (which reads the target back
     /// instead), so the two cannot drift.
     pub(crate) fn render(&mut self, scene: &Scene, clear_color: [f32; 4]) -> Result<()> {
+        self.cached_layer_frame = self.cached_layer_frame.wrapping_add(1);
+        self.prepare_cached_layers(scene)?;
+
         let depth_scale = quad_depth_scale(scene.quads.len());
         self.pre_draw(&clear_color, depth_scale)?;
         self.upload_scene_buffers(scene)?;
 
+        let main_viewport = self
+            .resources
+            .as_ref()
+            .context("resources missing")?
+            .viewport;
         let mut waited_textures = Vec::new();
         let draw_result = self
             .wait_for_shared_textures(scene, &mut waited_textures)
-            .and_then(|()| self.draw_scene_batches(scene, depth_scale));
+            .and_then(|()| self.draw_scene_batches(scene, depth_scale, main_viewport));
         let signal_result = self.signal_shared_textures(&waited_textures, draw_result.is_err());
         draw_result?;
         signal_result?;
+        Ok(())
+    }
+
+    fn prepare_cached_layers(&mut self, scene: &Scene) -> Result<()> {
+        if scene.surfaces.is_empty() && self.cached_layers.is_empty() {
+            return Ok(());
+        }
+        let frame = self.cached_layer_frame;
+        for surface in &scene.surfaces {
+            let SurfaceSource::CachedLayer(layer) = &surface.source else {
+                continue;
+            };
+            if let Some(entry) = self.cached_layers.get_mut(&layer.id) {
+                entry.last_used_frame = frame;
+                continue;
+            }
+            self.rasterize_cached_layer(layer, frame)?;
+        }
+        self.cached_layers
+            .retain(|_, entry| entry.last_used_frame == frame);
+        Ok(())
+    }
+
+    fn rasterize_cached_layer(&mut self, layer: &CachedLayer, frame: u64) -> Result<()> {
+        let width = layer.pixel_bounds.size.width.0.max(1) as u32;
+        let height = layer.pixel_bounds.size.height.0.max(1) as u32;
+        let (texture, rtv, srv) = {
+            let device = &self.devices.as_ref().context("devices missing")?.device;
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: width,
+                Height: height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: RENDER_TARGET_FORMAT,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let mut texture = None;
+            unsafe { device.CreateTexture2D(&desc, None, Some(&mut texture))? };
+            let texture = texture.context("creating cached layer texture")?;
+            let mut rtv = None;
+            unsafe { device.CreateRenderTargetView(&texture, None, Some(&mut rtv))? };
+            let rtv = rtv.context("creating cached layer render target view")?;
+            let mut srv = None;
+            unsafe { device.CreateShaderResourceView(&texture, None, Some(&mut srv))? };
+            (texture, rtv, srv)
+        };
+
+        let needs_dsv = self
+            .cached_layer_depth_stencil
+            .as_ref()
+            .is_none_or(|ds| ds.width < width || ds.height < height);
+        if needs_dsv {
+            let device = &self.devices.as_ref().context("devices missing")?.device;
+            let ds_width = self
+                .cached_layer_depth_stencil
+                .as_ref()
+                .map_or(width, |ds| ds.width.max(width));
+            let ds_height = self
+                .cached_layer_depth_stencil
+                .as_ref()
+                .map_or(height, |ds| ds.height.max(height));
+            let (ds_texture, ds_view) =
+                create_depth_stencil_texture_and_view(device, ds_width, ds_height)?;
+            self.cached_layer_depth_stencil = Some(CachedLayerDepthStencil {
+                _texture: ds_texture,
+                view: ds_view,
+                width: ds_width,
+                height: ds_height,
+            });
+        }
+
+        let dsv = self
+            .cached_layer_depth_stencil
+            .as_ref()
+            .and_then(|ds| ds.view.clone())
+            .context("missing cached layer depth stencil view")?;
+        let viewport = D3D11_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: width as f32,
+            Height: height as f32,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        };
+        let viewport_origin = [
+            layer.pixel_bounds.origin.x.0 as f32,
+            layer.pixel_bounds.origin.y.0 as f32,
+        ];
+        let depth_scale = quad_depth_scale(layer.scene.quads.len());
+        self.pre_draw_target(
+            &rtv,
+            &dsv,
+            &viewport,
+            viewport_origin,
+            &[0.0, 0.0, 0.0, 0.0],
+            depth_scale,
+        )?;
+        self.upload_scene_buffers(&layer.scene)?;
+        self.draw_scene_batches(&layer.scene, depth_scale, viewport)?;
+
+        // Unbind the offscreen RTV so D3D11 allows binding it as an SRV in the main pass.
+        if let Some(devices) = &self.devices {
+            unsafe { devices.device_context.OMSetRenderTargets(None, None) };
+        }
+        self.cached_layers.insert(
+            layer.id,
+            CachedLayerEntry {
+                _texture: texture,
+                srv,
+                last_used_frame: frame,
+            },
+        );
         Ok(())
     }
 
@@ -569,6 +727,7 @@ impl D3D11Renderer {
                         .context("waiting on shared texture fence")?;
                     waited_textures.push(texture.clone());
                 }
+                SurfaceSource::CachedLayer(_) => {}
             }
         }
         Ok(())
@@ -613,7 +772,12 @@ impl D3D11Renderer {
         }
     }
 
-    fn draw_scene_batches(&mut self, scene: &Scene, depth_scale: f32) -> Result<()> {
+    fn draw_scene_batches(
+        &mut self,
+        scene: &Scene,
+        depth_scale: f32,
+        viewport: D3D11_VIEWPORT,
+    ) -> Result<()> {
         let annotation = self
             .devices
             .as_ref()
@@ -640,10 +804,10 @@ impl D3D11Renderer {
             // Quad shaders assign each quad its own depth.
             // In every other batch type, the depth is fixed to the position of the quad cursor.
             if matches!(&batch, PrimitiveBatch::Quads(_)) {
-                self.set_viewport_depth_range(0.0, 1.0)?;
+                self.set_viewport_depth_range(viewport, 0.0, 1.0)?;
             } else {
                 let depth = quad_depth(quad_cursor, depth_scale);
-                self.set_viewport_depth_range(depth, depth)?;
+                self.set_viewport_depth_range(viewport, depth, depth)?;
             }
 
             match batch {
@@ -781,14 +945,18 @@ impl D3D11Renderer {
         }
     }
 
-    fn set_viewport_depth_range(&self, minimum_depth: f32, maximum_depth: f32) -> Result<()> {
+    fn set_viewport_depth_range(
+        &self,
+        base_viewport: D3D11_VIEWPORT,
+        minimum_depth: f32,
+        maximum_depth: f32,
+    ) -> Result<()> {
         let devices = self.devices.as_ref().context("devices missing")?;
-        let resources = self.resources.as_ref().context("resources missing")?;
         // Equal endpoints collapse every shader depth to the same value.
         let viewport = D3D11_VIEWPORT {
             MinDepth: minimum_depth,
             MaxDepth: maximum_depth,
-            ..resources.viewport
+            ..base_viewport
         };
         unsafe {
             devices
@@ -1164,6 +1332,19 @@ impl D3D11Renderer {
                         1,
                     )?;
                 }
+                SurfaceSource::CachedLayer(layer) => {
+                    let Some(entry) = self.cached_layers.get(&layer.id) else {
+                        continue;
+                    };
+                    self.pipelines.surfaces.draw_range_with_texture(
+                        &devices.device_context,
+                        slice::from_ref(&entry.srv),
+                        batch_params,
+                        slice::from_ref(&self.globals.sampler),
+                        (start + offset) as u32,
+                        1,
+                    )?;
+                }
             }
         }
         Ok(())
@@ -1432,7 +1613,7 @@ struct GlobalParams {
     subpixel_enhanced_contrast: f32,
     is_bgr: u32,
     depth_scale: f32,
-    _pad: [u32; 2],
+    viewport_origin: [f32; 2],
 }
 
 #[derive(Clone, Copy, Debug, Default)]

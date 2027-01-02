@@ -108,6 +108,10 @@ impl gpui::PlatformHeadlessRenderer for D3D11HeadlessRenderer {
         self.renderer.sprite_atlas()
     }
 
+    fn supports_cached_layers(&self) -> bool {
+        true
+    }
+
     #[cfg(feature = "bench-support")]
     fn take_gpu_stats(&mut self) -> Result<gpui::GpuStats> {
         let stats = self.gpu_frame_profiler.take_stats()?;
@@ -479,6 +483,81 @@ mod tests {
         let stats = renderer.take_gpu_stats()?;
         assert!(stats.frame_times.is_empty());
         assert!(stats.vertex_shader_invocations.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn cached_layer_matches_direct_rendering_and_survives_device_lost() -> Result<()> {
+        let mut renderer = D3D11HeadlessRenderer::new()?;
+        let target_size = device_size(64, 48);
+
+        let build_base_quads = |scene: &mut Scene| {
+            // Non-zero origin (11, 7) with opaque background, translucent overlay, and rounded box.
+            scene.insert_primitive(solid_quad(
+                11.0,
+                7.0,
+                40.0,
+                30.0,
+                gpui::rgb(0x1e222d).into(),
+            ));
+            scene.insert_primitive(solid_quad(
+                15.0,
+                11.0,
+                16.0,
+                18.0,
+                gpui::rgba(0x26a69a80).into(),
+            ));
+            let mut rounded = solid_quad(25.0, 14.0, 18.0, 16.0, gpui::rgb(0xef5350).into());
+            rounded.corner_radii = gpui::Corners::all(gpui::ScaledPixels(4.0));
+            scene.insert_primitive(rounded);
+        };
+        let overlay_quad = solid_quad(18.0, 10.0, 2.0, 28.0, gpui::rgb(0xffffff).into());
+
+        let mut direct = Scene::default();
+        build_base_quads(&mut direct);
+        direct.insert_primitive(overlay_quad);
+        direct.finish();
+        let expected = renderer.render_scene_to_image(&direct, target_size)?;
+
+        let mut sub_scene = Scene::default();
+        build_base_quads(&mut sub_scene);
+        sub_scene.finish();
+        let pixel_bounds = gpui::Bounds::new(
+            gpui::point(DevicePixels(11), DevicePixels(7)),
+            device_size(40, 30),
+        );
+        let scaled_bounds = gpui::Bounds::new(
+            gpui::point(gpui::ScaledPixels(11.0), gpui::ScaledPixels(7.0)),
+            gpui::size(gpui::ScaledPixels(40.0), gpui::ScaledPixels(30.0)),
+        );
+        let layer = gpui::CachedLayer::new(pixel_bounds, std::sync::Arc::new(sub_scene));
+        let mut cached = Scene::default();
+        cached.insert_primitive(gpui::PaintSurface {
+            order: 0,
+            bounds: scaled_bounds,
+            content_mask: gpui::ContentMask {
+                bounds: scaled_bounds,
+            },
+            opacity: 1.0,
+            source: gpui::SurfaceSource::CachedLayer(layer),
+        });
+        cached.insert_primitive(overlay_quad);
+        cached.finish();
+
+        // First render rasterizes the layer (cache miss); second composites the cached texture (hit).
+        let miss = renderer.render_scene_to_image(&cached, target_size)?;
+        let hit = renderer.render_scene_to_image(&cached, target_size)?;
+        assert_eq!(miss.pixels(), expected.pixels(), "cache miss differed");
+        assert_eq!(hit.pixels(), expected.pixels(), "cache hit differed");
+
+        // After device lost, the renderer must re-rasterize from the Arc<Scene> cleanly.
+        renderer.handle_device_lost()?;
+        let recovered = renderer.render_scene_to_image(&cached, target_size)?;
+        assert_eq!(
+            recovered.pixels(),
+            expected.pixels(),
+            "post-device-lost render differed"
+        );
         Ok(())
     }
 }
